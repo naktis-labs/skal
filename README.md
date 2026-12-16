@@ -14,6 +14,9 @@ The implementation is intentionally not an adoption, join, upgrade or disaster r
 
 The flake exports `nixosModules.default` (with the kubernetes.nix overlay)
 and `nixosModules.skalBare` (for callers who provide their own component package set).
+Both exports supply a pinned upstream nix-snapshotter recipe and its globset
+dependency, avoiding the missing dependency and import-from-derivation in the
+initial nixpkgs nix-snapshotter package.
 For an existing NixOS flake, add the input and import its module:
 
 ```nix
@@ -74,7 +77,7 @@ nix build -L .#checks.x86_64-linux.bootstrap-state
 nix build -L .#checks.x86_64-linux.single-node
 ```
 
-The implementation pins both upstream input revisions directly in `flake.nix`.
+The implementation pins upstream input revisions directly in `flake.nix`.
 The lockfile needs to be generated on a Nix-capable host.
 The state-machine tests also run without Nix using Python, Bash, jq, OpenSSL and
 standard GNU/Linux utilities:
