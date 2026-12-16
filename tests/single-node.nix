@@ -111,6 +111,7 @@
 
   testScript = ''
     import json
+    from datetime import timedelta
 
     k = "kubectl --kubeconfig=/var/lib/kubernetes/admin.conf"
     start_all()
@@ -122,11 +123,17 @@
         machine.wait_for_unit("skal-pause.service")
         machine.wait_for_unit("kubelet.service")
         machine.wait_for_unit("skal-ready.service")
-        machine.wait_until_succeeds(f"{k} get --raw=/readyz", timeout=120)
+        machine.wait_until_succeeds(f"{k} get --raw=/readyz", timeout=timedelta(seconds=120))
         machine.succeed(f"{k} wait --for=condition=Ready node/machine --timeout=120s")
         for pod in ["etcd-machine", "kube-apiserver-machine",
                     "kube-controller-manager-machine", "kube-scheduler-machine"]:
-            machine.succeed(f"{k} -n kube-system wait --for=condition=Ready pod/{pod} --timeout=120s")
+            # The API and node may be ready before built-in PriorityClasses
+            # and static mirror pods have been registered. Retry NotFound as
+            # well as transient readiness failures, with a bounded deadline.
+            machine.wait_until_succeeds(
+                f"{k} -n kube-system wait --for=condition=Ready pod/{pod} --timeout=5s",
+                timeout=timedelta(seconds=180),
+            )
 
     def get_uid(kind, name):
         return json.loads(machine.succeed(f"{k} get {kind} {name} -o json"))["metadata"]["uid"]
@@ -183,7 +190,7 @@
 
     with subtest("Graceful shutdown and persistent cluster recovery after reboot"):
         # Ensure kubelet really holds a shutdown delay lock on logind.
-        machine.wait_until_succeeds("systemd-inhibit --list --no-pager | grep -F 'Kubelet needs time to handle node shutdown'", timeout=30)
+        machine.wait_until_succeeds("systemd-inhibit --list --no-pager | grep -F 'Kubelet needs time to handle node shutdown'", timeout=timedelta(seconds=30))
         machine.succeed("test ! -e /var/lib/skal-test-shutdown/terminated")
         # QEMU starts with -no-reboot by default. Wait for the old process
         # to exit, then recreate QEMU and virtiofsd using the same disk.
@@ -207,7 +214,7 @@
         # Graceful node shutdown terminates pods; the Deployment controller
         # restores the workload rather than requiring the same pod UID.
         machine.succeed(f"{k} rollout status deployment/skal-oci --timeout=120s")
-        machine.wait_until_succeeds(f"{k} exec deployment/skal-oci -- /bin/busybox echo skal-ok | grep -Fx skal-ok", timeout=120)
+        machine.wait_until_succeeds(f"{k} exec deployment/skal-oci -- /bin/busybox echo skal-ok | grep -Fx skal-ok", timeout=timedelta(seconds=120))
         assert "test-fixture" in machine.succeed(
             f"{k} get secret skal-secret -o jsonpath='{{.data.value}}' | base64 -d"
         )
