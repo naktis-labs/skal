@@ -14,20 +14,41 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  bootstrap-state:
+  evaluate:
+    name: Evaluate flake and bootstrap tests
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      # SHA-256 repositories require checkout with object-format support.
+      # Test the actual PR head rather than an unavailable synthetic merge SHA.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
       - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31
-      - run: nix flake check --no-build
-      - run: nix build -L .#checks.x86_64-linux.bootstrap-state
+        with:
+          extra_nix_config: |
+            allow-import-from-derivation = false
+      # Explicit path references bypass Nix's SHA-256-incompatible Git fetcher.
+      - name: Evaluate flake outputs without builds or IFD
+        run: nix flake check --no-build --show-trace path:.
+      - name: Evaluate the single-node VM derivation
+        run: nix eval --raw --show-trace 'path:.#checks.x86_64-linux.single-node.drvPath'
+      - name: Run bootstrap regression tests
+        run: nix build -L --show-trace 'path:.#checks.x86_64-linux.bootstrap-state'
 
   single-node:
+    name: Single-node NixOS VM integration
+    needs: evaluate
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
       - name: Enable KVM for the Nix build users
         run: |
           test -c /dev/kvm
@@ -36,4 +57,6 @@ jobs:
         with:
           extra_nix_config: |
             system-features = nixos-test benchmark big-parallel kvm
-      - run: nix build -L .#checks.x86_64-linux.single-node
+            allow-import-from-derivation = false
+      - name: Build and run the integration test
+        run: nix build -L --show-trace 'path:.#checks.x86_64-linux.single-node'

@@ -71,11 +71,17 @@ etcd container startup also rejects loss of an established database.
 On an x86_64 Linux development host with Nix flakes enabled and KVM available:
 
 ```sh
-nix flake lock
-nix flake check --no-build
-nix build -L .#checks.x86_64-linux.bootstrap-state
-nix build -L .#checks.x86_64-linux.single-node
+nix flake lock path:.
+nix flake check --no-build --show-trace --option allow-import-from-derivation false path:.
+nix build -L 'path:.#checks.x86_64-linux.bootstrap-state'
+nix build -L 'path:.#checks.x86_64-linux.single-node'
 ```
+
+The explicit `path:` flake reference also works in SHA-256 Git checkouts where
+Nix's Git fetcher cannot open the repository. It includes ignored and untracked
+files, so use a clean checkout without local secrets.
+CI evaluates the flake and VM derivation without IFD and runs the bootstrap
+regression tests before starting the KVM integration build.
 
 The implementation pins upstream input revisions directly in `flake.nix`.
 The lockfile needs to be generated on a Nix-capable host.
