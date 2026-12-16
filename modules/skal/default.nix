@@ -77,6 +77,8 @@ let
   pauseImage = pkgs.dockerTools.buildImage {
     name = pauseName;
     tag = pauseTag;
+    # ctr images import --local expects an uncompressed outer tar.
+    compressor = "none";
     copyToRoot = pausePackage;
     config.Entrypoint = [ "/bin/pause" ];
   };

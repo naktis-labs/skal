@@ -13,6 +13,8 @@
       workload = pkgs.dockerTools.buildImage {
         name = "localhost/skal/test-workload";
         tag = "test";
+        # ctr images import --local expects an uncompressed outer tar.
+        compressor = "none";
         copyToRoot = pkgs.busybox;
         config.Cmd = [ "/bin/busybox" "sleep" "3600" ];
       };
