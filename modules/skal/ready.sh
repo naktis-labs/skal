@@ -31,7 +31,8 @@ touch "$state_dir/status/established"
 if [[ ! -e "$state_dir/status/bootstrap-complete" ]]; then
   # kubeadm-generated admin.conf uses the kubeadm:cluster-admins group; the
   # corresponding binding is normally installed by kubeadm init. Bootstrap
-  # it once, along with native kubelet client rotation approval.
+  # it once, along with native kubelet client rotation approval and the
+  # API server client identity\x27s access to the kubelet API.
   "${admin[@]}" apply -f "$rbac"
   wait_for "${admin[@]}" get node "$node_name"
   "${admin[@]}" label node "$node_name" 'node-role.kubernetes.io/control-plane=' --overwrite

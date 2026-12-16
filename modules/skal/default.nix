@@ -130,7 +130,8 @@ let
         (
           {
             name,
-            group,
+            subject,
+            kind ? "Group",
             role,
           }:
           {
@@ -145,8 +146,8 @@ let
             subjects = [
               {
                 apiGroup = "rbac.authorization.k8s.io";
-                kind = "Group";
-                name = group;
+                inherit kind;
+                name = subject;
               }
             ];
           }
@@ -154,13 +155,21 @@ let
         [
           {
             name = "kubeadm:cluster-admins";
-            group = "kubeadm:cluster-admins";
+            subject = "kubeadm:cluster-admins";
             role = "cluster-admin";
           }
           {
             name = "skal:node-client-certificate-rotation";
-            group = "system:nodes";
+            subject = "system:nodes";
             role = "system:certificates.k8s.io:certificatesigningrequests:selfnodeclient";
+          }
+          {
+            # The API server authenticates to kubelet with this certificate CN.
+            # Use the upstream kubelet API role, not cluster-admin.
+            name = "skal:apiserver-kubelet-client";
+            subject = "kube-apiserver-kubelet-client";
+            kind = "User";
+            role = "system:kubelet-api-admin";
           }
         ];
   });
