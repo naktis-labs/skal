@@ -116,6 +116,10 @@ let
         serverTLSBootstrap = false;
         readOnlyPort = 0;
         registerNode = true;
+        # The upstream shutdown manager is enabled by default, but needs
+        # nonzero budgets to acquire its logind shutdown delay inhibitor.
+        shutdownGracePeriod = "${toString (if cfg.shutdown.enable then cfg.shutdown.gracePeriodSeconds else 0)}s";
+        shutdownGracePeriodCriticalPods = "${toString (if cfg.shutdown.enable then cfg.shutdown.criticalPodsGracePeriodSeconds else 0)}s";
         clusterDomain = cfg.clusterDomain;
         clusterDNS = cfg.clusterDNS;
       } cfg.kubelet.settings
@@ -248,6 +252,24 @@ in
       description = "Package providing bin/pause for the locally built sandbox image.";
     };
 
+    shutdown = {
+      enable = mkOption {
+        type = types.bool;
+        default = true;
+        description = "Enable kubelet graceful node shutdown via systemd-logind.";
+      };
+      gracePeriodSeconds = mkOption {
+        type = types.ints.positive;
+        default = 60;
+        description = "Total graceful node shutdown budget in seconds, including critical pods.";
+      };
+      criticalPodsGracePeriodSeconds = mkOption {
+        type = types.ints.positive;
+        default = 30;
+        description = "Final portion of the shutdown budget reserved for critical pods, including the control plane.";
+      };
+    };
+
     kubelet.settings = mkOption {
       type = types.attrsOf ((pkgs.formats.json { }).type);
       default = { };
@@ -260,6 +282,20 @@ in
 
   config = mkIf cfg.enable {
     assertions = [
+      {
+        assertion = !cfg.shutdown.enable || cfg.shutdown.criticalPodsGracePeriodSeconds < cfg.shutdown.gracePeriodSeconds;
+        message = "Skal shutdown requires a positive budget for ordinary pods before critical pods.";
+      }
+      {
+        assertion = !(cfg.kubelet.settings ? shutdownGracePeriod)
+          && !(cfg.kubelet.settings ? shutdownGracePeriodCriticalPods)
+          && !(cfg.kubelet.settings ? shutdownGracePeriodByPodPriority);
+        message = "Configure graceful shutdown through services.skal.shutdown, not raw kubelet shutdown periods.";
+      }
+      {
+        assertion = !cfg.shutdown.enable || (cfg.kubelet.settings.featureGates.GracefulNodeShutdown or true);
+        message = "Skal graceful shutdown requires the kubelet GracefulNodeShutdown feature.";
+      }
       {
         assertion = config.nix.enable;
         message = "Skal requires a functioning Nix store and daemon for nix-snapshotter.";
@@ -290,6 +326,13 @@ in
         message = "Skal needs containerd.settings; an overriding containerd.configFile is unsupported.";
       }
     ];
+
+    # Configure the host declaratively rather than relying on kubelet's
+    # fallback, which writes /etc/systemd/logind.conf.d at runtime.
+    services.logind.enable = mkIf cfg.shutdown.enable true;
+    services.logind.settings.Login.InhibitDelayMaxSec = mkIf cfg.shutdown.enable (
+      lib.mkDefault (cfg.shutdown.gracePeriodSeconds + 5)
+    );
 
     boot.kernelModules = [
       "br_netfilter"
@@ -452,14 +495,14 @@ in
         "nix-snapshotter.service"
         "skal-pause.service"
         "skal-bootstrap.service"
-      ];
+      ] ++ lib.optional cfg.shutdown.enable "systemd-logind.service";
       after = [
         "network-online.target"
         "containerd.service"
         "nix-snapshotter.service"
         "skal-pause.service"
         "skal-bootstrap.service"
-      ];
+      ] ++ lib.optional cfg.shutdown.enable "systemd-logind.service";
       path = with pkgs; [
         coreutils
         iproute2

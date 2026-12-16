@@ -66,6 +66,30 @@ Credentials and the encryption-at-rest key are generated at runtime under
 Cluster identity, versions and datastore presence are checked before boot;
 etcd container startup also rejects loss of an established database.
 
+### Graceful node shutdown
+
+Enabled by default. Skal configures kubelet's native graceful node shutdown
+manager and systemd-logind's shutdown delay budget declaratively. Ordinary
+pods receive the first 30 seconds; critical pods (including control-plane
+static pods) receive the final 30 seconds. The host inhibitor allows five
+additional seconds for bookkeeping.
+
+```nix
+services.skal.shutdown = {
+  enable = true;
+  gracePeriodSeconds = 60;
+  criticalPodsGracePeriodSeconds = 30;
+};
+```
+
+These are maximum phase budgets, not fixed sleeps. Use normal logind-mediated
+reboot or poweroff; forced shutdown, sudden power loss and direct shutdown
+target activation bypass this guarantee. A host override of logind's
+`InhibitDelayMaxSec` must leave sufficient time for the configured budget.
+Graceful shutdown terminates ordinary pods; use controllers such as Deployments
+or StatefulSets for workload recovery. This is not a cluster-wide drain or
+a guarantee of strict ordering within the critical-pod phase.
+
 ### Run the checks
 
 On an x86_64 Linux development host with Nix flakes enabled and KVM available:
@@ -97,8 +121,9 @@ python3 tests/test-bootstrap.py modules/skal/bootstrap.sh
 
 The VM test requires restricted networking, supplies its own bridge CNI and
 local ordinary OCI workload image, verifies encrypted secrets and runs
-`kubectl exec`. It checks that API resource identity and key material survive
-a reboot. The mocked bootstrap tests cover interrupted generation and
+`kubectl exec`. It checks a durable application SIGTERM marker, verifies that
+API resource identity and key material survive a reboot, and checks that the
+Deployment workload becomes executable again. The mocked bootstrap tests cover interrupted generation and
 non-destructive rejection of existing or incomplete state.
 
 ### Known limitations
