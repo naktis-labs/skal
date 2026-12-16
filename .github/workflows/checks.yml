@@ -45,6 +45,8 @@ jobs:
         run: nix flake check --no-build --show-trace path:.
       - name: Evaluate the single-node VM derivation
         run: nix eval --raw --show-trace 'path:.#checks.x86_64-linux.single-node.drvPath'
+      - name: Verify generated flake.nix is current
+        run: nix build -L --show-trace 'path:.#checks.x86_64-linux.check-flake-file'
       - name: Run bootstrap regression tests
         run: nix build -L --show-trace 'path:.#checks.x86_64-linux.bootstrap-state'
 

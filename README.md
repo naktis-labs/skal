@@ -90,6 +90,28 @@ Graceful shutdown terminates ordinary pods; use controllers such as Deployments
 or StatefulSets for workload recovery. This is not a cluster-wide drain or
 a guarantee of strict ordering within the critical-pod phase.
 
+### Flake architecture
+
+Skal uses flake-parts with the dendritic pattern. All Nix files in
+`modules/` are flake-parts modules, recursively discovered by import-tree.
+Features declare their own inputs with `flake-file.inputs` and contribute
+NixOS aspects via `flake.modules.nixos`. The existing `nixosModules` exports
+are compatibility aliases. Nix helper functions and runtime scripts live
+in `lib/skal/`, and NixOS VM fixtures live in `tests/`.
+
+The root `flake.nix` is generated, not the source of truth. After modifying
+input declarations, regenerate it and update the lock:
+
+```sh
+nix run 'path:.#write-flake'
+nix flake lock path:.
+nix build -L 'path:.#checks.x86_64-linux.check-flake-file'
+```
+
+For a new input that is not yet in the generated flake, first run the
+generator without referencing that input in any eagerly evaluated module
+imports. Commit the generated flake and lock alongside the declarations.
+
 ### Run the checks
 
 On an x86_64 Linux development host with Nix flakes enabled and KVM available:
@@ -104,19 +126,19 @@ nix build -L 'path:.#checks.x86_64-linux.single-node'
 The explicit `path:` flake reference also works in SHA-256 Git checkouts where
 Nix's Git fetcher cannot open the repository. It includes ignored and untracked
 files, so use a clean checkout without local secrets.
-CI evaluates the flake and VM derivation without IFD and runs the bootstrap
-regression tests before starting the KVM integration build.
+CI evaluates the flake and VM derivation without IFD, checks that the generated
+flake is current, and runs bootstrap regression tests before the KVM integration build.
 Both CI jobs substitute from `https://skal.cachix.org`; trusted pushes to main
 can publish build results there if `CACHIX_AUTH_TOKEN` is configured as a
 repository Actions secret. Pull requests never receive that write token.
 
-The implementation pins upstream input revisions directly in `flake.nix`.
+The flake-parts modules pin upstream input revisions; flake-file renders those pins into `flake.nix`.
 The lockfile needs to be generated on a Nix-capable host.
 The state-machine tests also run without Nix using Python, Bash, jq, OpenSSL and
 standard GNU/Linux utilities:
 
 ```sh
-python3 tests/test-bootstrap.py modules/skal/bootstrap.sh
+python3 tests/test-bootstrap.py lib/skal/bootstrap.sh
 ```
 
 The VM test requires restricted networking, supplies its own bridge CNI and
