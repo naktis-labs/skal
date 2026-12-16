@@ -112,11 +112,12 @@
         machine.succeed("load-test-workload")
         machine.succeed(
             f"{k} run skal-oci --image=localhost/skal/test-workload:test "
-            "--image-pull-policy=Never --restart=Never --command -- /bin/busybox sleep 3600"
+            "--image-pull-policy=Never --restart=Always --command -- /bin/busybox sleep 3600"
         )
         machine.succeed(f"{k} wait --for=condition=Ready pod/skal-oci --timeout=120s")
         pod = json.loads(machine.succeed(f"{k} get pod skal-oci -o json"))
         assert pod["status"]["podIP"].startswith("10.244.0.")
+        workload_uid = pod["metadata"]["uid"]
         # Also tests verified API-server -> kubelet TLS and exec proxying.
         assert "skal-ok" in machine.succeed(f"{k} exec skal-oci -- /bin/busybox echo skal-ok")
 
@@ -149,10 +150,13 @@
     with subtest("The same cluster and workload return after a reboot"):
         # QEMU starts with -no-reboot by default. Wait for the old process
         # to exit, then recreate QEMU and virtiofsd using the same disk.
+        boot_id = machine.succeed("cat /proc/sys/kernel/random/boot_id")
         machine.reboot()
         machine.wait_for_shutdown()
         machine.start()
         wait_for_cluster()
+        assert machine.succeed("cat /proc/sys/kernel/random/boot_id") != boot_id
+        assert get_uid("pod", "skal-oci") == workload_uid
         assert get_uid("configmap", "persistence") == configmap_uid
         assert get_uid("node", "machine") == node_uid
         assert "skal" in machine.succeed(f"{k} get configmap persistence -o jsonpath='{{.data.value}}'")
@@ -161,7 +165,8 @@
             "/var/lib/kubernetes/encryption-config.json"
         )
         machine.succeed(f"{k} wait --for=condition=Ready pod/skal-oci --timeout=120s")
-        assert "skal-ok" in machine.succeed(f"{k} exec skal-oci -- /bin/busybox echo skal-ok")
+        # Ready can briefly reflect the pre-reboot status stored in etcd.
+        machine.wait_until_succeeds(f"{k} exec skal-oci -- /bin/busybox echo skal-ok | grep -Fx skal-ok", timeout=120)
         assert "test-fixture" in machine.succeed(
             f"{k} get secret skal-secret -o jsonpath='{{.data.value}}' | base64 -d"
         )
