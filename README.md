@@ -4,3 +4,164 @@ A declarative Kubernetes distribution built on NixOS, available as a NixOS modul
 ## Design
 
 See the [architecture decision records](docs/adr/README.md) for the proposed architecture and implementation scope.
+
+## Experimental single-node module
+
+**Development prototype. Do not enable on an existing Kubernetes node or a production cluster.**
+The first implementation targets a fresh, combined control-plane/etcd/worker node on NixOS,
+with Kubernetes 1.36, etcd 3.6, containerd, crun and nix-snapshotter.
+The implementation is intentionally not an adoption, join, upgrade or disaster recovery tool.
+
+The flake exports `nixosModules.default` (with the kubernetes.nix overlay)
+and `nixosModules.skalBare` (for callers who provide their own component package set).
+Both exports supply a pinned upstream nix-snapshotter recipe and its globset
+dependency, avoiding the missing dependency and import-from-derivation in the
+initial nixpkgs nix-snapshotter package.
+For an existing NixOS flake, add the input and import its module:
+
+```nix
+# flake.nix inputs
+skal = {
+  url = "github:naktis-labs/skal";
+  inputs.nixpkgs.follows = "nixpkgs";
+};
+```
+
+```nix
+# In the experimental node configuration
+{ inputs, pkgs, ... }:
+{
+  imports = [ inputs.skal.nixosModules.default ];
+
+  services.skal = {
+    enable = true;
+    bootstrap.mode = "initialize";
+    nodeAddress = "192.168.1.10"; # An IPv4 address already configured on this host.
+    kubernetes.packageSet = pkgs.kubernetes_1_36;
+  };
+}
+```
+
+Use ordinary NixOS deployment commands to activate the configuration.
+The module leaves the firewall, host DNS, swap devices and ordinary host services
+under the operator's control. It does not install CNI, DNS, kube-proxy or other
+addons. Supply a compatible CNI separately; the API can start before CNI is
+installed, but the node will not be Ready for networked workloads. Only expose
+the API port to the networks that need it.
+
+After bootstrap:
+
+```sh
+sudo kubectl --kubeconfig=/var/lib/kubernetes/admin.conf get nodes
+sudo kubectl --kubeconfig=/var/lib/kubernetes/admin.conf get pods -A
+sudo journalctl -u skal-bootstrap -u skal-ready -u kubelet -u containerd -u nix-snapshotter
+```
+
+Control-plane pods are Nix-backed images, and the sandbox image is built from
+upstream pause source and preloaded into the local containerd image store.
+Kubeadm is only used for local certificate and kubeconfig generation.
+Credentials and the encryption-at-rest key are generated at runtime under
+`/var/lib/kubernetes`, not in the Nix store. etcd data lives under
+`/var/lib/etcd`. The kubelet's own state is under `/var/lib/kubelet`.
+Cluster identity, versions and datastore presence are checked before boot;
+etcd container startup also rejects loss of an established database.
+
+### Graceful node shutdown
+
+Enabled by default. Skal configures kubelet's native graceful node shutdown
+manager and systemd-logind's shutdown delay budget declaratively. Ordinary
+pods receive the first 30 seconds; critical pods (including control-plane
+static pods) receive the final 30 seconds. The host inhibitor allows five
+additional seconds for bookkeeping.
+
+```nix
+services.skal.shutdown = {
+  enable = true;
+  gracePeriodSeconds = 60;
+  criticalPodsGracePeriodSeconds = 30;
+};
+```
+
+These are maximum phase budgets, not fixed sleeps. Use normal logind-mediated
+reboot or poweroff; forced shutdown, sudden power loss and direct shutdown
+target activation bypass this guarantee. A host override of logind's
+`InhibitDelayMaxSec` must leave sufficient time for the configured budget.
+Graceful shutdown terminates ordinary pods; use controllers such as Deployments
+or StatefulSets for workload recovery. This is not a cluster-wide drain or
+a guarantee of strict ordering within the critical-pod phase.
+
+### Flake architecture
+
+Skal uses flake-parts with the dendritic pattern. All Nix files in
+`modules/` are flake-parts modules, recursively discovered by import-tree.
+Features declare their own inputs with `flake-file.inputs` and contribute
+NixOS aspects via `flake.modules.nixos`. The existing `nixosModules` exports
+are compatibility aliases. Nix helper functions and runtime scripts live
+in `lib/skal/`, and NixOS VM fixtures live in `tests/`.
+
+The root `flake.nix` is generated, not the source of truth. After modifying
+input declarations, regenerate it and update the lock:
+
+```sh
+nix run 'path:.#write-flake'
+nix flake lock path:.
+nix build -L 'path:.#checks.x86_64-linux.check-flake-file'
+```
+
+For a new input that is not yet in the generated flake, first run the
+generator without referencing that input in any eagerly evaluated module
+imports. Commit the generated flake and lock alongside the declarations.
+
+### Run the checks
+
+On an x86_64 Linux development host with Nix flakes enabled and KVM available:
+
+```sh
+nix flake lock path:.
+nix flake check --no-build --show-trace --option allow-import-from-derivation false path:.
+nix build -L 'path:.#checks.x86_64-linux.bootstrap-state'
+nix build -L 'path:.#checks.x86_64-linux.single-node'
+```
+
+The explicit `path:` flake reference also works in SHA-256 Git checkouts where
+Nix's Git fetcher cannot open the repository. It includes ignored and untracked
+files, so use a clean checkout without local secrets.
+CI evaluates the flake and VM derivation without IFD, checks that the generated
+flake is current, and runs bootstrap regression tests before the KVM integration build.
+Both CI jobs substitute from `https://skal.cachix.org`; trusted pushes to main
+can publish build results there if `CACHIX_AUTH_TOKEN` is configured as a
+repository Actions secret. Pull requests never receive that write token.
+
+The flake-parts modules pin upstream input revisions; flake-file renders those pins into `flake.nix`.
+The lockfile needs to be generated on a Nix-capable host.
+The state-machine tests also run without Nix using Python, Bash, jq, OpenSSL and
+standard GNU/Linux utilities:
+
+```sh
+python3 tests/test-bootstrap.py lib/skal/bootstrap.sh
+```
+
+The VM test requires restricted networking, supplies its own bridge CNI and
+local ordinary OCI workload image, verifies encrypted secrets and runs
+`kubectl exec`. It checks a durable application SIGTERM marker, verifies that
+API resource identity and key material survive a reboot, and checks that the
+Deployment workload becomes executable again. The mocked bootstrap tests cover interrupted generation and
+non-destructive rejection of existing or incomplete state.
+
+### Known limitations
+
+- Initial implementation only: one IPv4 node, no external etcd, HA, join, Kine,
+  IPv6/dual-stack, migration, runtime classes or coordinated upgrades.
+- The module rejects changes to the recorded cluster identity or selected
+  Kubernetes/etcd version. Automatic certificate renewal for the control
+  plane and the kubelet's serving certificate, key rotation, backups and
+  explicit restore/decommission workflows are not implemented.
+- On the first node, kubeadm provisions an initial kubelet client identity;
+  native client rotation is configured. Worker TLS bootstrap is deferred.
+- nix-snapshotter's image service can resolve Nix image references, and the
+  default snapshotter also handles conventional OCI images. Workload-level
+  restriction of Nix image references is not implemented; do not treat this
+  prototype as a hardened multi-tenant host.
+- No declared compatibility matrix until the VM check has actually passed.
+  Existing persistent state is never intentionally reinitialized by the
+  module. Recovery from interrupted transitions still requires operator review.
