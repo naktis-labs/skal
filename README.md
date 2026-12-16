@@ -82,6 +82,9 @@ Nix's Git fetcher cannot open the repository. It includes ignored and untracked
 files, so use a clean checkout without local secrets.
 CI evaluates the flake and VM derivation without IFD and runs the bootstrap
 regression tests before starting the KVM integration build.
+Both CI jobs substitute from `https://skal.cachix.org`; trusted pushes to main
+can publish build results there if `CACHIX_AUTH_TOKEN` is configured as a
+repository Actions secret. Pull requests never receive that write token.
 
 The implementation pins upstream input revisions directly in `flake.nix`.
 The lockfile needs to be generated on a Nix-capable host.
