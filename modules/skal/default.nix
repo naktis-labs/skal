@@ -1,0 +1,507 @@
+# SPDX-License-Identifier: MPL-2.0
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
+let
+  inherit (lib) mkIf mkOption mkEnableOption types;
+  cfg = config.services.skal;
+  k8s = cfg.kubernetes.packageSet;
+  stateDir = "/var/lib/kubernetes";
+  etcdDir = "/var/lib/etcd";
+  pkiDir = "${stateDir}/pki";
+  runtimeEndpoint = "unix:///run/containerd/containerd.sock";
+  snapshotterSocket = "/run/nix-snapshotter/nix-snapshotter.sock";
+  imageEndpoint = "unix://${snapshotterSocket}";
+
+  kubernetesVersion = lib.getVersion k8s.kube-apiserver;
+  # Prevent unsupported configuration/version transitions in the first
+  # implementation. Upgrades and adoption require a deliberate workflow.
+  identity = pkgs.writeText "skal-cluster-identity.json" (builtins.toJSON {
+    schema = 1;
+    inherit (cfg) nodeName nodeAddress podCIDR serviceCIDR clusterDomain;
+    kubernetesVersion = kubernetesVersion;
+    etcdVersion = lib.getVersion cfg.etcd.package;
+  });
+
+  initConfig = pkgs.writeText "skal-kubeadm-init.json" (builtins.toJSON {
+    apiVersion = "kubeadm.k8s.io/v1beta4";
+    kind = "InitConfiguration";
+    localAPIEndpoint = {
+      advertiseAddress = cfg.nodeAddress;
+      bindPort = 6443;
+    };
+    nodeRegistration = {
+      name = cfg.nodeName;
+      criSocket = runtimeEndpoint;
+      taints = [ ];
+    };
+  });
+
+  clusterConfig = pkgs.writeText "skal-kubeadm-cluster.json" (builtins.toJSON {
+    apiVersion = "kubeadm.k8s.io/v1beta4";
+    kind = "ClusterConfiguration";
+    kubernetesVersion = "v${kubernetesVersion}";
+    controlPlaneEndpoint = "${cfg.nodeAddress}:6443";
+    # bootstrap.sh injects only its private staging directory at runtime.
+    networking = {
+      dnsDomain = cfg.clusterDomain;
+      serviceSubnet = cfg.serviceCIDR;
+      podSubnet = cfg.podCIDR;
+    };
+    apiServer.certSANs = [
+      cfg.nodeAddress
+      cfg.nodeName
+      "127.0.0.1"
+      "localhost"
+    ];
+    etcd.local = {
+      dataDir = etcdDir;
+      serverCertSANs = [ "127.0.0.1" ];
+      peerCertSANs = [ "127.0.0.1" ];
+    };
+  });
+
+  staticPods = import ./manifests.nix {
+    inherit pkgs cfg stateDir pkiDir etcdDir;
+  };
+
+  pausePackage = cfg.runtime.pausePackage;
+  # The sandbox is pulled internally by containerd, not by the kubelet image
+  # service. Preload a normal locally-built OCI archive before starting kubelet.
+  pauseName = "localhost/skal/pause";
+  pauseTag = builtins.substring 0 32 (baseNameOf (toString pausePackage));
+  pauseRef = "${pauseName}:${pauseTag}";
+  pauseImage = pkgs.dockerTools.buildImage {
+    name = pauseName;
+    tag = pauseTag;
+    copyToRoot = pausePackage;
+    config.Entrypoint = [ "/bin/pause" ];
+  };
+
+  snapshotterConfig = (pkgs.formats.toml { }).generate "skal-nix-snapshotter.toml" {
+    address = snapshotterSocket;
+    root = "/var/lib/containerd/io.containerd.snapshotter.v1.nix";
+    image_service = {
+      enable = true;
+      containerd_address = "/run/containerd/containerd.sock";
+    };
+  };
+
+  kubeletConfig = pkgs.writeText "skal-kubelet.json" (
+    builtins.toJSON (
+      lib.recursiveUpdate {
+        apiVersion = "kubelet.config.k8s.io/v1beta1";
+        kind = "KubeletConfiguration";
+        address = cfg.nodeAddress;
+        staticPodPath = toString staticPods.directory;
+        containerRuntimeEndpoint = runtimeEndpoint;
+        imageServiceEndpoint = imageEndpoint;
+        cgroupDriver = "systemd";
+        failSwapOn = false;
+        memorySwap.swapBehavior = "NoSwap";
+        authentication = {
+          anonymous.enabled = false;
+          webhook.enabled = true;
+          x509.clientCAFile = "${pkiDir}/ca.crt";
+        };
+        authorization.mode = "Webhook";
+        tlsCertFile = "${pkiDir}/kubelet-serving.crt";
+        tlsPrivateKeyFile = "${pkiDir}/kubelet-serving.key";
+        rotateCertificates = true;
+        serverTLSBootstrap = false;
+        readOnlyPort = 0;
+        registerNode = true;
+        clusterDomain = cfg.clusterDomain;
+        clusterDNS = cfg.clusterDNS;
+      } cfg.kubelet.settings
+    )
+  );
+
+  bootstrapRBAC = pkgs.writeText "skal-bootstrap-rbac.json" (builtins.toJSON {
+    apiVersion = "v1";
+    kind = "List";
+    items =
+      map
+        (
+          {
+            name,
+            group,
+            role,
+          }:
+          {
+            apiVersion = "rbac.authorization.k8s.io/v1";
+            kind = "ClusterRoleBinding";
+            metadata.name = name;
+            roleRef = {
+              apiGroup = "rbac.authorization.k8s.io";
+              kind = "ClusterRole";
+              name = role;
+            };
+            subjects = [
+              {
+                apiGroup = "rbac.authorization.k8s.io";
+                kind = "Group";
+                name = group;
+              }
+            ];
+          }
+        )
+        [
+          {
+            name = "kubeadm:cluster-admins";
+            group = "kubeadm:cluster-admins";
+            role = "cluster-admin";
+          }
+          {
+            name = "skal:node-client-certificate-rotation";
+            group = "system:nodes";
+            role = "system:certificates.k8s.io:certificatesigningrequests:selfnodeclient";
+          }
+        ];
+  });
+in
+{
+  options.services.skal = {
+    enable = mkEnableOption "the experimental single-node Skal Kubernetes distribution";
+
+    bootstrap.mode = mkOption {
+      type = types.nullOr (types.enum [ "initialize" ]);
+      default = null;
+      description = ''
+        Explicit bootstrap intent. The initial prototype only initializes a
+        new local cluster; subsequent starts validate its existing identity.
+      '';
+    };
+
+    nodeName = mkOption {
+      type = types.strMatching "[a-z0-9]([-a-z0-9.]*[a-z0-9])?";
+      default = lib.toLower config.networking.hostName;
+      description = "Kubernetes node name, fixed for the lifetime of this prototype cluster.";
+    };
+
+    nodeAddress = mkOption {
+      type = types.strMatching "[0-9]{1,3}(\\.[0-9]{1,3}){3}";
+      example = "192.168.1.10";
+      description = "Explicit IPv4 address already configured on the host for kubelet and the API server.";
+    };
+
+    podCIDR = mkOption {
+      type = types.str;
+      default = "10.244.0.0/16";
+      description = "IPv4 pod network; the operator supplies the CNI.";
+    };
+    serviceCIDR = mkOption {
+      type = types.str;
+      default = "10.96.0.0/12";
+      description = "IPv4 Kubernetes service network.";
+    };
+    clusterDomain = mkOption {
+      type = types.str;
+      default = "cluster.local";
+      description = "Kubernetes cluster DNS domain.";
+    };
+    clusterDNS = mkOption {
+      type = types.listOf types.str;
+      default = [ ];
+      description = "Optional cluster DNS IPs; Skal does not install a DNS addon.";
+    };
+
+    kubernetes.packageSet = mkOption {
+      type = types.raw;
+      default = pkgs.kubernetes_1_36;
+      defaultText = lib.literalExpression "pkgs.kubernetes_1_36";
+      description = ''
+        Upstream versioned Kubernetes component package set. Select
+        independently of the OS. Version transitions of an existing
+        prototype cluster are deliberately rejected.
+      '';
+    };
+
+    etcd.package = mkOption {
+      type = types.package;
+      default = pkgs.etcd_3_6;
+      defaultText = lib.literalExpression "pkgs.etcd_3_6";
+      description = "Package providing the managed single-member etcd and its client tools.";
+    };
+
+    runtime.pausePackage = mkOption {
+      type = types.package;
+      default = import ./pause.nix {
+        inherit pkgs;
+        inherit (k8s) kubernetes;
+      };
+      defaultText = lib.literalMD "Pause built from the selected Kubernetes source.";
+      description = "Package providing bin/pause for the locally built sandbox image.";
+    };
+
+    kubelet.settings = mkOption {
+      type = types.attrsOf ((pkgs.formats.json { }).type);
+      default = { };
+      description = ''
+        Upstream KubeletConfiguration overrides. Do not replace required
+        bootstrap or runtime parameters unless deliberately adapting the node.
+      '';
+    };
+  };
+
+  config = mkIf cfg.enable {
+    assertions = [
+      {
+        assertion = config.nix.enable;
+        message = "Skal requires a functioning Nix store and daemon for nix-snapshotter.";
+      }
+      {
+        assertion = cfg.bootstrap.mode == "initialize";
+        message = "Skal needs explicit services.skal.bootstrap.mode = \"initialize\"; join/adopt are not implemented.";
+      }
+      {
+        assertion = !(lib.hasPrefix "127." cfg.nodeAddress) && cfg.nodeAddress != "0.0.0.0";
+        message = "Skal needs a non-loopback, non-wildcard IPv4 nodeAddress.";
+      }
+      {
+        assertion = !(config.services.k3s.enable or false);
+        message = "Skal cannot be enabled alongside k3s. Migration is not implemented.";
+      }
+      {
+        assertion = !(config.services.kubernetes.kubelet.enable or false)
+          && (config.services.kubernetes.roles or [ ]) == [ ];
+        message = "Disable the nixpkgs Kubernetes distribution before enabling Skal.";
+      }
+      {
+        assertion = !(config.services.etcd.enable or false);
+        message = "The prototype owns local etcd; a separate managed etcd service would conflict.";
+      }
+      {
+        assertion = config.virtualisation.containerd.configFile == null;
+        message = "Skal needs containerd.settings; an overriding containerd.configFile is unsupported.";
+      }
+    ];
+
+    boot.kernelModules = [
+      "br_netfilter"
+      "overlay"
+    ];
+    boot.kernel.sysctl = {
+      "net.ipv4.ip_forward" = lib.mkDefault 1;
+      "net.bridge.bridge-nf-call-iptables" = lib.mkDefault 1;
+      "net.bridge.bridge-nf-call-ip6tables" = lib.mkDefault 1;
+    };
+
+    # In particular, do not create /var/lib/kubernetes: its existence is
+    # meaningful to the initialization guard.
+    systemd.tmpfiles.rules = [
+      "d /etc/cni/net.d - - - -"
+      "d /etc/containerd/certs.d - - - -"
+    ];
+
+    environment.systemPackages = [
+      k8s.kubectl
+      k8s.kubeadm
+      cfg.etcd.package
+      pkgs.cri-tools
+      pkgs.crun
+    ];
+    # Retain the archives themselves and their entire realizable closures.
+    # No registry is required to start these components.
+    system.extraDependencies = staticPods.images ++ [ pauseImage ];
+
+    virtualisation.containerd = {
+      enable = true;
+      # nixpkgs's module uses config version 2; containerd 2 migrates it.
+      settings = {
+        plugins."io.containerd.grpc.v1.cri" = {
+          sandbox_image = pauseRef;
+          disable_snapshot_annotations = false;
+          containerd = {
+            snapshotter = "nix";
+            default_runtime_name = "crun";
+            runtimes.crun = {
+              runtime_type = "io.containerd.runc.v2";
+              options = {
+                BinaryName = "${pkgs.crun}/bin/crun";
+                SystemdCgroup = true;
+              };
+            };
+          };
+          cni.conf_dir = "/etc/cni/net.d";
+          registry.config_path = "/etc/containerd/certs.d";
+        };
+        plugins."io.containerd.transfer.v1.local".unpack_config = [
+          {
+            platform = "linux/${pkgs.go.GOARCH}";
+            snapshotter = "nix";
+          }
+        ];
+        proxy_plugins.nix = {
+          type = "snapshot";
+          address = snapshotterSocket;
+          exports.enable_remote_snapshot_annotations = "true";
+        };
+      };
+    };
+
+    # nix-snapshotter initializes the backend CRI connection asynchronously,
+    # so its snapshot socket can be ready before containerd starts.
+    systemd.services.nix-snapshotter = {
+      description = "Nix image service and containerd snapshotter";
+      wantedBy = [ "multi-user.target" ];
+      before = [ "containerd.service" ];
+      after = [ "local-fs.target" "nix-daemon.socket" ];
+      requires = [ "nix-daemon.socket" ];
+      partOf = [ "containerd.service" ];
+      path = [ config.nix.package ];
+      serviceConfig = {
+        ExecStart = "${pkgs.nix-snapshotter}/bin/nix-snapshotter --config ${snapshotterConfig}";
+        Type = "notify";
+        Delegate = true;
+        Restart = "on-failure";
+        RestartSec = 2;
+        RuntimeDirectory = "nix-snapshotter";
+        RuntimeDirectoryMode = "0750";
+        RuntimeDirectoryPreserve = "yes";
+      };
+    };
+
+    systemd.services.containerd = {
+      requires = [ "nix-snapshotter.service" ];
+      after = [ "nix-snapshotter.service" ];
+      path = [ pkgs.crun ];
+    };
+
+    systemd.services.skal-pause = {
+      description = "Preload the locally built Kubernetes sandbox image";
+      requires = [ "containerd.service" "nix-snapshotter.service" ];
+      after = [ "containerd.service" "nix-snapshotter.service" ];
+      before = [ "kubelet.service" ];
+      partOf = [ "containerd.service" ];
+      path = [ pkgs.containerd pkgs.cri-tools pkgs.coreutils ];
+      serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+        TimeoutStartSec = 120;
+      };
+      script = ''
+        ctr --namespace k8s.io images import --local --snapshotter nix ${pauseImage}
+        for attempt in $(seq 1 60); do
+          if crictl --runtime-endpoint ${runtimeEndpoint} --image-endpoint ${imageEndpoint} \
+            inspecti ${pauseRef} >/dev/null 2>&1; then
+            exit 0
+          fi
+          sleep 1
+        done
+        echo "Skal: sandbox image was not visible through CRI" >&2
+        exit 1
+      '';
+    };
+
+    systemd.services.skal-bootstrap = {
+      description = "Initialize or validate Skal's persistent cluster identity";
+      before = [ "kubelet.service" ];
+      after = [ "local-fs.target" "systemd-tmpfiles-setup.service" "network-online.target" ];
+      wants = [ "network-online.target" ];
+      path = [
+        k8s.kubeadm
+        pkgs.coreutils
+        pkgs.diffutils
+        pkgs.findutils
+        pkgs.jq
+        pkgs.openssl
+        pkgs.util-linux
+      ];
+      serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+        UMask = "0077";
+      };
+      script = ''
+        if [ ! -e /sys/fs/cgroup/cgroup.controllers ]; then
+          echo "Skal requires cgroups v2" >&2
+          exit 1
+        fi
+        exec ${pkgs.bash}/bin/bash ${./bootstrap.sh} ${lib.escapeShellArgs [
+          stateDir
+          etcdDir
+          (toString identity)
+          (toString initConfig)
+          (toString clusterConfig)
+          "/var/lib/kubelet"
+        ]}
+      '';
+    };
+
+    systemd.services.kubelet = {
+      description = "Skal Kubernetes kubelet";
+      wantedBy = [ "multi-user.target" ];
+      wants = [ "network-online.target" ];
+      requires = [
+        "containerd.service"
+        "nix-snapshotter.service"
+        "skal-pause.service"
+        "skal-bootstrap.service"
+      ];
+      after = [
+        "network-online.target"
+        "containerd.service"
+        "nix-snapshotter.service"
+        "skal-pause.service"
+        "skal-bootstrap.service"
+      ];
+      path = with pkgs; [
+        coreutils
+        iproute2
+        iptables
+        ethtool
+        util-linux
+        socat
+        conntrack-tools
+      ];
+      serviceConfig = {
+        ExecStart = lib.escapeShellArgs [
+          "${k8s.kubelet}/bin/kubelet"
+          "--config=${kubeletConfig}"
+          "--kubeconfig=${stateDir}/kubelet.conf"
+          "--hostname-override=${cfg.nodeName}"
+          "--node-ip=${cfg.nodeAddress}"
+          "--root-dir=/var/lib/kubelet"
+        ];
+        Delegate = true;
+        KillMode = "process";
+        Restart = "always";
+        RestartSec = 5;
+        OOMScoreAdjust = -999;
+        StateDirectory = "kubelet";
+        StateDirectoryMode = "0700";
+      };
+      unitConfig.StartLimitIntervalSec = 0;
+    };
+
+    systemd.services.skal-ready = {
+      description = "Wait for Skal's API and finish initial cluster enrollment";
+      wantedBy = [ "multi-user.target" ];
+      requires = [ "kubelet.service" ];
+      after = [ "kubelet.service" ];
+      partOf = [ "kubelet.service" ];
+      path = [ k8s.kubectl pkgs.coreutils ];
+      serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+        Restart = "on-failure";
+        RestartSec = 5;
+        TimeoutStartSec = 720;
+        UMask = "0077";
+      };
+      unitConfig.StartLimitIntervalSec = 0;
+      script = ''
+        exec ${pkgs.bash}/bin/bash ${./ready.sh} ${lib.escapeShellArgs [
+          stateDir
+          etcdDir
+          cfg.nodeName
+          (toString bootstrapRBAC)
+        ]}
+      '';
+    };
+  };
+}

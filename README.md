@@ -4,3 +4,105 @@ A declarative Kubernetes distribution built on NixOS, available as a NixOS modul
 ## Design
 
 See the [architecture decision records](docs/adr/README.md) for the proposed architecture and implementation scope.
+
+## Experimental single-node module
+
+**Development prototype. Do not enable on an existing Kubernetes node or a production cluster.**
+The first implementation targets a fresh, combined control-plane/etcd/worker node on NixOS,
+with Kubernetes 1.36, etcd 3.6, containerd, crun and nix-snapshotter.
+The implementation is intentionally not an adoption, join, upgrade or disaster recovery tool.
+
+The flake exports `nixosModules.default` (with the kubernetes.nix overlay)
+and `nixosModules.skalBare` (for callers who provide their own component package set).
+For an existing NixOS flake, add the input and import its module:
+
+```nix
+# flake.nix inputs
+skal = {
+  url = "github:naktis-labs/skal";
+  inputs.nixpkgs.follows = "nixpkgs";
+};
+```
+
+```nix
+# In the experimental node configuration
+{ inputs, pkgs, ... }:
+{
+  imports = [ inputs.skal.nixosModules.default ];
+
+  services.skal = {
+    enable = true;
+    bootstrap.mode = "initialize";
+    nodeAddress = "192.168.1.10"; # An IPv4 address already configured on this host.
+    kubernetes.packageSet = pkgs.kubernetes_1_36;
+  };
+}
+```
+
+Use ordinary NixOS deployment commands to activate the configuration.
+The module leaves the firewall, host DNS, swap devices and ordinary host services
+under the operator's control. It does not install CNI, DNS, kube-proxy or other
+addons. Supply a compatible CNI separately; the API can start before CNI is
+installed, but the node will not be Ready for networked workloads. Only expose
+the API port to the networks that need it.
+
+After bootstrap:
+
+```sh
+sudo kubectl --kubeconfig=/var/lib/kubernetes/admin.conf get nodes
+sudo kubectl --kubeconfig=/var/lib/kubernetes/admin.conf get pods -A
+sudo journalctl -u skal-bootstrap -u skal-ready -u kubelet -u containerd -u nix-snapshotter
+```
+
+Control-plane pods are Nix-backed images, and the sandbox image is built from
+upstream pause source and preloaded into the local containerd image store.
+Kubeadm is only used for local certificate and kubeconfig generation.
+Credentials and the encryption-at-rest key are generated at runtime under
+`/var/lib/kubernetes`, not in the Nix store. etcd data lives under
+`/var/lib/etcd`. The kubelet's own state is under `/var/lib/kubelet`.
+Cluster identity, versions and datastore presence are checked before boot;
+etcd container startup also rejects loss of an established database.
+
+### Run the checks
+
+On an x86_64 Linux development host with Nix flakes enabled and KVM available:
+
+```sh
+nix flake lock
+nix flake check --no-build
+nix build -L .#checks.x86_64-linux.bootstrap-state
+nix build -L .#checks.x86_64-linux.single-node
+```
+
+The implementation pins both upstream input revisions directly in `flake.nix`.
+The lockfile needs to be generated on a Nix-capable host.
+The state-machine tests also run without Nix using Python, Bash, jq, OpenSSL and
+standard GNU/Linux utilities:
+
+```sh
+python3 tests/test-bootstrap.py modules/skal/bootstrap.sh
+```
+
+The VM test requires restricted networking, supplies its own bridge CNI and
+local ordinary OCI workload image, verifies encrypted secrets and runs
+`kubectl exec`. It checks that API resource identity and key material survive
+a reboot. The mocked bootstrap tests cover interrupted generation and
+non-destructive rejection of existing or incomplete state.
+
+### Known limitations
+
+- Initial implementation only: one IPv4 node, no external etcd, HA, join, Kine,
+  IPv6/dual-stack, migration, runtime classes or coordinated upgrades.
+- The module rejects changes to the recorded cluster identity or selected
+  Kubernetes/etcd version. Automatic certificate renewal for the control
+  plane and the kubelet's serving certificate, key rotation, backups and
+  explicit restore/decommission workflows are not implemented.
+- On the first node, kubeadm provisions an initial kubelet client identity;
+  native client rotation is configured. Worker TLS bootstrap is deferred.
+- nix-snapshotter's image service can resolve Nix image references, and the
+  default snapshotter also handles conventional OCI images. Workload-level
+  restriction of Nix image references is not implemented; do not treat this
+  prototype as a hardened multi-tenant host.
+- No declared compatibility matrix until the VM check has actually passed.
+  Existing persistent state is never intentionally reinitialized by the
+  module. Recovery from interrupted transitions still requires operator review.
