@@ -147,7 +147,11 @@
         )
 
     with subtest("The same cluster and workload return after a reboot"):
+        # QEMU starts with -no-reboot by default. Wait for the old process
+        # to exit, then recreate QEMU and virtiofsd using the same disk.
         machine.reboot()
+        machine.wait_for_shutdown()
+        machine.start()
         wait_for_cluster()
         assert get_uid("configmap", "persistence") == configmap_uid
         assert get_uid("node", "machine") == node_uid
