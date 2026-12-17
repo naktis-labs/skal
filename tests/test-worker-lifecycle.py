@@ -230,6 +230,23 @@ class LifecycleTests(unittest.TestCase):
             self.assertEqual(error['outcome'], 'recovery_required')
             self.assertEqual(path.read_bytes(), before)
 
+    def test_an_unknown_phase_is_refused(self):
+        # An older generation of the tool meets a record with a phase it does
+        # not know. It must refuse instead of guessing.
+        self.start()
+        path = self.directory / 'operation.json'
+        data = json.loads(path.read_text())
+        data['phase'] = 'awaiting_approval'
+        data['outcome'] = 'awaiting_approval'
+        path.write_text(json.dumps(data))
+        before = path.read_bytes()
+        result, error = self.run_cli('status')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(error['outcome'], 'recovery_required')
+        result, error = self.run_cli('fail', {'reason': 'verification_failed'})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(path.read_bytes(), before)
+
     def test_permissions_atomic_replacement_and_no_secrets(self):
         self.start()
         path = self.directory / 'operation.json'
