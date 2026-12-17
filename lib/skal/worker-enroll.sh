@@ -15,6 +15,10 @@ observe=${SKAL_WORKER_OBSERVE:-}
 
 fail() { echo "skal-worker-enroll: $*" >&2; exit 1; }
 
+# EX_TEMPFAIL: the condition is transient. Nothing was decided and nothing
+# was changed, so the enrollment may be repeated without operator action.
+transient() { echo "skal-worker-enroll: $*" >&2; exit 75; }
+
 # Persist that the enrollment needs explicit recovery before stopping.
 escalate() {
   printf '{"reason": "%s"}' "$1" |
@@ -62,15 +66,30 @@ exec 9>"$lock"
 flock -x 9
 
 # The read-only plan must succeed before any persistent state is created.
+preflight_status=0
 plan=$(python3 "$preflight" --kubeconfig "$credential" --ca "$ca" --node "$node" \
   --version "$version" --kubectl "$kubectl" --state "$state" --identity "$identity" \
-  --kubelet-state "$kubelet" --etcd-state "$etcd") || {
-  reason=$(printf '%s' "$plan" | jq -r '.error // "preflight failed"' 2>/dev/null || true)
-  [ -n "$reason" ] || reason="preflight failed"
+  --kubelet-state "$kubelet" --etcd-state "$etcd") || preflight_status=$?
+outcome=$(printf '%s' "$plan" | jq -r '.outcome // empty' 2>/dev/null || true)
+reason=$(printf '%s' "$plan" | jq -r '.error // empty' 2>/dev/null || true)
+code=$(printf '%s' "$plan" | jq -r '.error_code // empty' 2>/dev/null || true)
+[ -n "$reason" ] || reason="preflight failed"
+# The stable code of the plan is reported with the reason, so that the
+# journal names the condition that was classified.
+if [ -n "$code" ]; then
+  reason="$reason ($code)"
+fi
+# The plan is the authority: a plan that reports a transient condition is
+# repeated, and every other failure fails closed.
+if [ "$outcome" = retryable ]; then
+  transient "$reason"
+fi
+if [ -z "$outcome" ] && [ "$preflight_status" -eq 75 ]; then
+  transient "the preflight reported a transient failure"
+fi
+if [ "$preflight_status" -ne 0 ] || [ "$outcome" != ready ]; then
   fail "$reason"
-}
-outcome=$(printf '%s' "$plan" | jq -r '.outcome')
-[ "$outcome" = ready ] || fail "preflight did not report a ready plan"
+fi
 
 # The state of the previous attempt decides whether this is a first attempt,
 # a retry or an already completed enrollment.
@@ -105,10 +124,12 @@ if [ "$phase" = completed ]; then
       --endpoint "$endpoint" --node "$node" --expected-uid "$recorded_uid"); then
     error=$(printf '%s' "$observed" | jq -r '.error // "inconsistent"' 2>/dev/null || true)
     case "$error" in
-      unavailable) fail "the completed enrollment could not be confirmed; API unavailable" ;;
+      unavailable) transient "the completed enrollment could not be confirmed; API unavailable" ;;
       node_not_found) reason=node_missing ;;
       node_uid_changed) reason=node_uid_changed ;;
-      unauthorized|forbidden) reason=credentials_invalid ;;
+      # A rejected credential and a failed trust check are permanent. They
+      # must not be retried as if the API server were unavailable.
+      unauthorized|forbidden|trust_failed) reason=credentials_invalid ;;
       *) reason=observation_inconsistent ;;
     esac
     escalate "$reason" "the completed enrollment could not be confirmed; explicit recovery required"

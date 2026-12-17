@@ -11,6 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 ENROLL = Path(os.environ.get('SKAL_WORKER_ENROLL', ROOT / 'lib/skal/worker-enroll.sh'))
 READY = Path(os.environ.get('SKAL_WORKER_READY', ROOT / 'lib/skal/worker-ready.sh'))
 LIFECYCLE = Path(os.environ.get('SKAL_WORKER_LIFECYCLE', ROOT / 'lib/skal/worker-lifecycle.py'))
+RETRY = Path(os.environ.get('SKAL_WORKER_ENROLL_RETRY', ROOT / 'lib/skal/worker-enroll-retry.sh'))
 
 IDENTITY = {'node': 'worker', 'target_endpoint': 'https://control:6443',
             'ca_sha256': 'a' * 64, 'version': '1.36.4', 'fingerprint': 'b' * 64}
@@ -59,6 +60,15 @@ class WorkerEnroll(unittest.TestCase):
                                str(self.ca), 'worker', '1.36.4', str(self.kubectl)],
                               capture_output=True, text=True, env=self.env(**extra))
 
+    def enroll_with_retry(self, attempts=3, **extra):
+        environment = self.env(**extra)
+        environment['SKAL_WORKER_ENROLL_ATTEMPTS'] = str(attempts)
+        environment['SKAL_WORKER_ENROLL_RETRY_DELAY'] = '0'
+        return subprocess.run(['bash', str(RETRY), 'bash', str(ENROLL), str(self.state), str(self.kubelet),
+                               str(self.etcd), str(self.identity), str(self.credential), str(self.lifecycle),
+                               str(self.ca), 'worker', '1.36.4', str(self.kubectl)],
+                              capture_output=True, text=True, env=environment)
+
     def ready(self, endpoint='', **extra):
         return subprocess.run(['bash', str(READY), str(self.state), str(self.kubelet), str(self.lifecycle),
                                str(self.ca), 'worker', str(self.kubectl), endpoint],
@@ -88,8 +98,12 @@ plan = {'outcome': os.environ.get('PREFLIGHT_OUTCOME', 'ready'),
         'ca_sha256': 'a' * 64, 'version': '1.36.4', 'fingerprint': 'b' * 64}
 if plan['outcome'] != 'ready':
     plan['error'] = os.environ.get('PREFLIGHT_ERROR', 'blocked for test')
+    plan['error_code'] = os.environ.get(
+        'PREFLIGHT_ERROR_CODE',
+        'api_unavailable' if plan['outcome'] == 'retryable' else 'invalid_input')
+plan['retryable'] = plan['outcome'] == 'retryable'
 print(json.dumps(plan))
-sys.exit(0 if plan['outcome'] == 'ready' else 1)
+sys.exit({'ready': 0, 'retryable': 75}.get(plan['outcome'], 1))
 '''
 
 OBSERVER = '''#!/usr/bin/env python3
@@ -116,6 +130,28 @@ mkdir -p "$state/status"
 cp -- "$identity" "$state/identity.json"
 '''
 
+# A preflight that fails transiently for the first attempts and then reports
+# a ready plan, so the repeated enrollment can be observed.
+FLAKY_PREFLIGHT = '''#!/usr/bin/env python3
+import json, os, sys
+counter = os.environ['PREFLIGHT_COUNTER']
+count = 0
+if os.path.exists(counter):
+    count = int(open(counter).read().strip())
+with open(counter, 'w') as handle:
+    handle.write(str(count + 1))
+failures = int(os.environ.get('PREFLIGHT_FAILURES', '0'))
+plan = {'outcome': 'ready', 'node': 'worker', 'target_endpoint': 'https://control:6443',
+        'ca_sha256': 'a' * 64, 'version': '1.36.4', 'fingerprint': 'b' * 64, 'retryable': False}
+if count < failures:
+    plan['outcome'] = 'retryable'
+    plan['retryable'] = True
+    plan['error'] = 'the API server could not be reached'
+    plan['error_code'] = 'api_unavailable'
+print(json.dumps(plan))
+sys.exit(75 if plan['outcome'] == 'retryable' else 0)
+'''
+
 
 class EnrollFlow(WorkerEnroll):
     def test_fresh_enrollment_records_intent(self):
@@ -135,8 +171,98 @@ class EnrollFlow(WorkerEnroll):
 
     def test_blocked_preflight_stops_before_record(self):
         result = self.enroll(PREFLIGHT_OUTCOME='blocked')
-        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.returncode, 1)
         self.assertIn('blocked for test', result.stderr)
+        self.assertFalse((self.lifecycle / 'operation.json').exists())
+        self.assertFalse(self.state.exists())
+
+    def test_a_transient_preflight_failure_is_retryable(self):
+        # The API server could not be reached: the plan is not a decision, so
+        # nothing is created and the enrollment may be repeated.
+        result = self.enroll(PREFLIGHT_OUTCOME='retryable',
+                             PREFLIGHT_ERROR='the API server could not be reached')
+        self.assertEqual(result.returncode, 75)
+        self.assertIn('the API server could not be reached', result.stderr)
+        # The stable code of the plan is reported to the operator.
+        self.assertIn('api_unavailable', result.stderr)
+        self.assertFalse((self.lifecycle / 'operation.json').exists())
+        self.assertFalse(self.state.exists())
+
+    def test_a_trust_failure_in_the_preflight_fails_closed(self):
+        # A certificate the worker does not trust is permanent: it must not
+        # be retried as if the API server were unavailable.
+        result = self.enroll(PREFLIGHT_OUTCOME='blocked',
+                             PREFLIGHT_ERROR='the API server certificate is not trusted',
+                             PREFLIGHT_ERROR_CODE='trust_failed')
+        self.assertEqual(result.returncode, 1)
+        self.assertNotEqual(result.returncode, 75)
+        self.assertIn('trust_failed', result.stderr)
+        self.assertFalse((self.lifecycle / 'operation.json').exists())
+        self.assertFalse(self.state.exists())
+
+    def test_a_transient_preflight_failure_without_a_plan_is_retryable(self):
+        write(self.preflight, '#!/usr/bin/env python3\nimport sys\nsys.exit(75)\n', 0o700)
+        result = self.enroll()
+        self.assertEqual(result.returncode, 75)
+        self.assertFalse((self.lifecycle / 'operation.json').exists())
+        self.assertFalse(self.state.exists())
+
+    def test_a_repeated_enrollment_keeps_one_operation(self):
+        # The repeated enrollment decides nothing until the control plane
+        # answers. The record it writes afterwards is the only operation: the
+        # earlier attempts left no evidence and the operation identifier is
+        # not replaced.
+        counter = self.root / 'preflight-counter'
+        self.preflight = write(self.root / 'flaky.py', FLAKY_PREFLIGHT, 0o700)
+        result = self.enroll_with_retry(PREFLIGHT_FAILURES='2', PREFLIGHT_COUNTER=str(counter))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(int(counter.read_text().strip()), 3)
+        record = self.record()
+        self.assertEqual(record['phase'], 'running')
+        self.assertTrue(record['operation_id'])
+        self.assertNotIn('previous_operations', record)
+        operation_id = record['operation_id']
+
+        # A further enrollment of the same identity continues the operation
+        # instead of archiving it and starting a new one.
+        self.assertEqual(self.enroll(PREFLIGHT_COUNTER=str(counter),
+                                     PREFLIGHT_FAILURES='0').returncode, 0)
+        repeated = self.record()
+        self.assertEqual(repeated['operation_id'], operation_id)
+        self.assertNotIn('previous_operations', repeated)
+
+    def test_a_transient_failure_leaves_a_recovery_record_untouched(self):
+        # A record that needs explicit recovery stays exactly as it is. A
+        # transient outage must neither clear it nor archive it.
+        started = self.start_record()
+        self.lifecycle_tool('recovery', payload={'reason': 'credentials_invalid'})
+        escalated = self.record()
+        self.assertEqual(escalated['phase'], 'recovery_required')
+        result = self.enroll(PREFLIGHT_OUTCOME='retryable',
+                             PREFLIGHT_ERROR='the API server could not be reached')
+        self.assertEqual(result.returncode, 75)
+        record = self.record()
+        self.assertEqual(record['phase'], 'recovery_required')
+        self.assertEqual(record['failure_reason'], 'credentials_invalid')
+        self.assertEqual(record['operation_id'], started['operation_id'])
+        self.assertNotIn('previous_operations', record)
+
+    def test_a_transient_failure_leaves_a_running_record_untouched(self):
+        # An unfinished operation stays exactly as it is. A transient outage
+        # decides nothing and changes no evidence.
+        started = self.start_record()
+        result = self.enroll(PREFLIGHT_OUTCOME='retryable',
+                             PREFLIGHT_ERROR='the API server could not be reached')
+        self.assertEqual(result.returncode, 75)
+        record = self.record()
+        self.assertEqual(record['phase'], 'running')
+        self.assertEqual(record['operation_id'], started['operation_id'])
+        self.assertNotIn('previous_operations', record)
+
+    def test_an_unreadable_preflight_plan_fails_closed(self):
+        write(self.preflight, '#!/usr/bin/env python3\nimport sys\nsys.exit(2)\n', 0o700)
+        result = self.enroll()
+        self.assertEqual(result.returncode, 1)
         self.assertFalse((self.lifecycle / 'operation.json').exists())
         self.assertFalse(self.state.exists())
 
@@ -162,8 +288,38 @@ class EnrollFlow(WorkerEnroll):
         write(self.kubelet / 'pki' / 'kubelet-client-current.pem', 'certificate')
         result = self.enroll(OBSERVE_ERROR='unauthorized')
         self.assertNotEqual(result.returncode, 0)
+        self.assertNotEqual(result.returncode, 75)
         self.assertFalse((self.state / 'status' / 'established').exists())
         self.assertEqual(self.record()['failure_reason'], 'credentials_invalid')
+
+    def test_a_trust_failure_in_the_observation_requires_recovery(self):
+        # A trust failure that the observer reports is permanent: it must not
+        # be retried as if the API server were unavailable.
+        self.start_record()
+        self.lifecycle_tool('complete', payload={'node_uid': 'uid-1', 'node': 'worker'})
+        write(self.state / 'kubelet.conf', 'credentials')
+        write(self.kubelet / 'pki' / 'kubelet-client-current.pem', 'certificate')
+        result = self.enroll(OBSERVE_ERROR='trust_failed')
+        self.assertEqual(result.returncode, 1)
+        self.assertNotEqual(result.returncode, 75)
+        self.assertFalse((self.state / 'status' / 'established').exists())
+        record = self.record()
+        self.assertEqual(record['phase'], 'recovery_required')
+        self.assertEqual(record['failure_reason'], 'credentials_invalid')
+
+    def test_an_unknown_observation_failure_fails_closed(self):
+        # An error code the contract does not define is permanent: it must not
+        # be treated as a transient outage.
+        self.start_record()
+        self.lifecycle_tool('complete', payload={'node_uid': 'uid-1', 'node': 'worker'})
+        write(self.state / 'kubelet.conf', 'credentials')
+        write(self.kubelet / 'pki' / 'kubelet-client-current.pem', 'certificate')
+        result = self.enroll(OBSERVE_ERROR='something_new')
+        self.assertEqual(result.returncode, 1)
+        self.assertNotEqual(result.returncode, 75)
+        record = self.record()
+        self.assertEqual(record['phase'], 'recovery_required')
+        self.assertEqual(record['failure_reason'], 'observation_inconsistent')
 
     def test_completed_record_keeps_evidence_during_api_outage(self):
         self.start_record()
@@ -172,7 +328,9 @@ class EnrollFlow(WorkerEnroll):
         write(self.kubelet / 'pki' / 'kubelet-client-current.pem', 'certificate')
         before = self.record()
         result = self.enroll(OBSERVE_ERROR='unavailable')
-        self.assertNotEqual(result.returncode, 0)
+        # The API server could not be reached: the enrollment is transient and
+        # may be repeated, and the recorded evidence is not touched.
+        self.assertEqual(result.returncode, 75)
         self.assertEqual(self.record(), before)
         self.assertFalse((self.state / 'status' / 'established').exists())
         self.assertEqual(self.enroll().returncode, 0)
@@ -447,6 +605,16 @@ class ReadyFlow(WorkerEnroll):
         record = self.record()
         self.assertEqual(record['phase'], 'completed')
         self.assertNotIn('failure_reason', record)
+
+    def test_an_untrusted_api_requires_recovery(self):
+        # The worker does not trust the API server. That is permanent, so the
+        # service must not retry it as a transient outage.
+        self.lifecycle_tool('complete', payload={'node_uid': 'uid-1', 'node': 'worker'})
+        result = self.ready(OBSERVE_ERROR='trust_failed')
+        self.assertNotEqual(result.returncode, 0)
+        record = self.record()
+        self.assertEqual(record['phase'], 'recovery_required')
+        self.assertEqual(record['failure_reason'], 'credentials_invalid')
 
 
 if __name__ == '__main__':

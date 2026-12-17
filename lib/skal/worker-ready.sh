@@ -60,7 +60,7 @@ case "$phase" in
         node_not_found)
           escalate 'node_missing' "the registered worker node is missing; explicit recovery required"
           ;;
-        unauthorized|forbidden)
+        unauthorized|forbidden|trust_failed)
           escalate 'credentials_invalid' "the worker credential was rejected; explicit recovery required"
           ;;
         unavailable)

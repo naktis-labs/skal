@@ -11,6 +11,7 @@ import argparse
 import base64
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -21,12 +22,94 @@ NODE_UID_CHANGED = 'node_uid_changed'
 UNAUTHORIZED = 'unauthorized'
 FORBIDDEN = 'forbidden'
 UNAVAILABLE = 'unavailable'
+TRUST_FAILED = 'trust_failed'
 INCONSISTENT = 'inconsistent'
+
+# A certificate the worker does not trust is permanent: repeating the request
+# cannot make the worker trust the API server. These markers name the TLS and
+# certificate failures that a transport failure must not be mistaken for.
+TRUST_MARKERS = (
+    'x509:',
+    'certificate signed by unknown authority',
+    'unknown certificate authority',
+    'certificate verify failed',
+    'certificate has expired',
+    'certificate is not valid',
+    'certificate is valid for',
+    'bad certificate',
+    'certificate chain',
+    'certificate required',
+    'authority that is not trusted',
+    'unable to load client certificate',
+    'remote error: tls',
+)
+
+# The API server answered with an error status instead of a result. It is
+# transient in the same way an unreachable API server is. The names are the
+# status reasons the API server reports for the 429 and the 5xx range.
+SERVER_ERRORS = (
+    'internalerror',
+    'internalservererror',
+    'unexpectedservererror',
+    'serviceunavailable',
+    'toomanyrequests',
+    'badgateway',
+    'gatewaytimeout',
+    'requesttimeout',
+    'servertimeout',
+    'timeout',
+)
+
+# A transport failure means the request never reached the API server. It is
+# transient: the API server may come back.
+TRANSPORT_MARKERS = (
+    'the connection to the server',
+    'unable to connect to the server',
+    'connection refused',
+    'connection reset',
+    'connection timed out',
+    'dial tcp',
+    'no such host',
+    'no route to host',
+    'network is unreachable',
+    'host is unreachable',
+    'i/o timeout',
+    'handshake timeout',
+    'context deadline exceeded',
+    'client.timeout exceeded',
+    'request canceled',
+    'request timeout',
+    'timed out',
+    'server gave http response to https client',
+    # The API server closed the connection while the request was in flight,
+    # for example while it restarts.
+    'goaway',
+    'not closed cleanly',
+    'broken pipe',
+    'server closed the connection',
+)
 
 
 class Observation(Exception):
     def __init__(self, code):
         self.code = code
+
+
+def server_error(text):
+    """Report whether the API server answered with an error status."""
+    match = re.search(r'error from server \((\w+)\)', text)
+    if match:
+        return match.group(1) in SERVER_ERRORS
+    return 'the server is currently unable to handle the request' in text
+
+
+def transport_failure(text):
+    """Report whether the request failed to reach the API server."""
+    if any(marker in text for marker in TRANSPORT_MARKERS):
+        return True
+    # The connection ended before an answer arrived. The marker is matched as
+    # a word of its own, so an unrelated word cannot be mistaken for it.
+    return bool(re.search(r'(?<![0-9A-Za-z])eof(?![0-9A-Za-z])', text))
 
 
 def classify(stderr):
@@ -35,9 +118,18 @@ def classify(stderr):
         return UNAUTHORIZED
     if 'forbidden' in text:
         return FORBIDDEN
+    if any(marker in text for marker in TRUST_MARKERS):
+        return TRUST_FAILED
+    if server_error(text):
+        return UNAVAILABLE
+    if transport_failure(text):
+        return UNAVAILABLE
     if 'notfound' in text or 'not found' in text:
         return NODE_NOT_FOUND
-    return UNAVAILABLE
+    # An error that names no known condition is not a proven outage.
+    # Repeating the request cannot be assumed to change the answer, so the
+    # caller must not treat it as transient.
+    return INCONSISTENT
 
 
 def main():

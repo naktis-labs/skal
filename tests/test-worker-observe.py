@@ -89,6 +89,60 @@ esac
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(json.loads(result.stdout)['error'], 'unavailable')
 
+    def test_a_rejected_connection_reports_unavailable(self):
+        # A refused connection is a transport failure: the API server may come
+        # back, so the caller may repeat the request.
+        result = self.observe(node_error='Unable to connect to the server: dial tcp 10.0.0.1:6443: connect: connection refused')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(json.loads(result.stdout)['error'], 'unavailable')
+
+    def test_an_untrusted_certificate_reports_a_permanent_code(self):
+        # A certificate the worker does not trust is permanent: repeating the
+        # request cannot make the worker trust the API server.
+        result = self.observe(node_error='Unable to connect to the server: x509: certificate signed by unknown authority')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(json.loads(result.stdout)['error'], 'trust_failed')
+
+    def test_an_expired_certificate_reports_a_permanent_code(self):
+        result = self.observe(node_error='Unable to connect to the server: x509: certificate has expired or is not yet valid')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(json.loads(result.stdout)['error'], 'trust_failed')
+
+    def test_a_rejected_client_certificate_reports_a_permanent_code(self):
+        # The API server refuses the worker's own certificate. The message
+        # names no x509 condition, so it must still be a trust failure and not
+        # an unreachable API server.
+        result = self.observe(node_error='remote error: tls: unknown certificate authority')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(json.loads(result.stdout)['error'], 'trust_failed')
+
+    def test_a_server_error_reports_unavailable(self):
+        # The API server answered with an error status. It is transient in the
+        # same way an unreachable API server is.
+        result = self.observe(node_error='Error from server (ServiceUnavailable): the server is currently unable to handle the request')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(json.loads(result.stdout)['error'], 'unavailable')
+
+    def test_an_unclassified_error_is_not_an_outage(self):
+        # An error that names no known condition is not a proven outage.
+        # Repeating the request cannot be assumed to change the answer, so
+        # the caller must not treat it as transient.
+        result = self.observe(node_error='error: the request failed for an unnamed reason')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(json.loads(result.stdout)['error'], 'inconsistent')
+
+    def test_a_closed_connection_reports_unavailable(self):
+        # The API server closed the connection while the request was in
+        # flight, for example while it restarts. That is transient.
+        result = self.observe(node_error='error: Get "https://control:6443/api?timeout=10s": http2: server sent GOAWAY and closed the connection')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(json.loads(result.stdout)['error'], 'unavailable')
+
+    def test_a_broken_connection_reports_unavailable(self):
+        result = self.observe(node_error='error: write tcp 10.0.0.1:44321->10.0.0.2:6443: write: broken pipe')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(json.loads(result.stdout)['error'], 'unavailable')
+
     def test_rejected_credential_reports_unauthorized(self):
         result = self.observe(node_error='error: You must be logged in to the server (Unauthorized)')
         self.assertNotEqual(result.returncode, 0)

@@ -90,6 +90,7 @@ in
       # enrollment marker persists and permits normal startup after reboot.
       systemd.services.kubelet.unitConfig.ConditionPathExists = "/var/lib/skal/enrollment-enabled";
       environment.systemPackages = [
+        pkgs.iptables
         (pkgs.writeShellScriptBin "load-test-workload" ''
           exec ${pkgs.containerd}/bin/ctr --namespace k8s.io images import \
             --local --snapshotter nix ${workload}
@@ -137,7 +138,7 @@ in
         # outside activation, and reports a machine-readable plan.
         worker.succeed("command -v skal-worker-preflight")
         plan = json.loads(worker.succeed("skal-worker-preflight || true"))
-        assert plan["outcome"] in ("ready", "blocked"), plan
+        assert plan["outcome"] in ("ready", "blocked", "retryable"), plan
 
     with subtest("Untrusted CA and invalid token cannot join"):
         worker.succeed("cp /var/lib/skal/bootstrap.conf /var/lib/skal/bad-ca.conf; openssl req -x509 -newkey rsa:2048 -nodes -subj /CN=wrong-ca -keyout /var/lib/skal/wrong.key -out /var/lib/skal/wrong.crt -days 1 >/dev/null 2>&1")
@@ -160,6 +161,46 @@ in
         control.succeed(f"{k} get csr -o json | jq -e '[.items[] | select(.spec.username | startswith(\"system:bootstrap:\"))] | length == 0'")
         control.fail(f"{k} get node worker")
         worker.succeed("systemctl stop kubelet.service; cp /var/lib/skal/good.conf /var/lib/skal/bootstrap.conf; rm -f /var/lib/skal/good.conf /var/lib/skal/bad-ca.conf /var/lib/skal/bad-token.conf /var/lib/skal/wrong.key /var/lib/skal/wrong.crt")
+
+    with subtest("A transient control-plane outage recovers without operator action"):
+        # The endpoint and the trust material do not change: only the API
+        # server is unreachable while the enrollment runs. The rule rejects
+        # the connection on the worker, so the API server itself stays intact.
+        worker.succeed("iptables -A OUTPUT -p tcp --dport 6443 -j REJECT")
+        # The client reports the refused connection. The command itself fails,
+        # so it is run in a shell of its own: the pipeline of the test driver
+        # fails as soon as one of its commands does.
+        worker.succeed(
+            "bash -c 'kubectl --kubeconfig=/var/lib/skal/bootstrap.conf get nodes --request-timeout=5s 2>&1 || true' "
+            "| grep -E 'refused|no route to host|network is unreachable|connection reset'"
+        )
+        worker.succeed("systemctl reset-failed skal-bootstrap.service kubelet.service || true")
+        worker.succeed("systemctl start --no-block kubelet.service")
+        # The enrollment reports the outage as transient and waits for the
+        # control plane instead of failing closed.
+        worker.wait_until_succeeds(
+            "journalctl -u skal-bootstrap.service --no-pager | grep -F 'the control plane is unavailable; retrying'",
+            timeout=timedelta(seconds=180),
+        )
+        # The retry budget of the enrollment runs out and the unit is repeated
+        # by systemd itself. Two exhausted budgets are only possible if the
+        # unit was activated again.
+        worker.wait_until_succeeds(
+            "test $(journalctl -u skal-bootstrap.service --no-pager | grep -c 'the control plane stayed unavailable after') -ge 2",
+            timeout=timedelta(seconds=300),
+        )
+        # The kubelet does not start while the enrollment is unresolved, and a
+        # transient failure decides nothing, so no evidence is recorded.
+        worker.fail("systemctl is-active kubelet.service | grep -qx active")
+        worker.fail("test -e /var/lib/skal/worker-lifecycle/operation.json")
+        # The control plane returns and the enrollment continues on its own.
+        worker.succeed("iptables -D OUTPUT -p tcp --dport 6443 -j REJECT")
+        worker.wait_for_unit("kubelet.service", timeout=timedelta(seconds=300))
+        # The repeated enrollment still records one operation. The outage
+        # left no evidence behind, so this is the first operation and it
+        # archives nothing.
+        record = json.loads(worker.succeed("cat /var/lib/skal/worker-lifecycle/operation.json"))
+        assert not record.get("previous_operations"), record
 
     with subtest("Inspect and approve the worker bootstrap CSR"):
         worker.succeed("systemctl reset-failed skal-bootstrap.service kubelet.service || true")
