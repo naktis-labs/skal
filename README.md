@@ -149,6 +149,58 @@ API resource identity and key material survive a reboot, and checks that the
 Deployment workload becomes executable again. The mocked bootstrap tests cover interrupted generation and
 non-destructive rejection of existing or incomplete state.
 
+### Release provenance
+
+The committed `flake.lock` and the generated `flake.nix` pin every build-time
+input: `nixpkgs`, `kubernetes.nix`, `nix-snapshotter`, `flake-parts`,
+`import-tree`, `flake-file` and `globset`. The lock file is the input
+declaration of record; the generated `flake.nix` is verified to be current by
+the `check-flake-file` check.
+
+The official binary cache is:
+
+| | |
+| --- | --- |
+| Substituter | `https://skal.cachix.org` |
+| Trusted key | `skal.cachix.org-1:kjD+hV0OT/Jv65DVRVXZ2lyNlhmvLifHxwVly/LXCVw=` |
+
+Nix verifies every path it downloads against the trusted key, so the key is
+what makes a cache trusted, not the URL. Configure it as an extra
+substituter and keep the upstream defaults:
+
+```sh
+nix build --extra-substituters https://skal.cachix.org \
+  --extra-trusted-public-keys 'skal.cachix.org-1:kjD+hV0OT/Jv65DVRVXZ2lyNlhmvLifHxwVly/LXCVw=' \
+  'path:.#checks.x86_64-linux.bootstrap-state'
+```
+
+Selecting a different trusted cache is the same operation: add it with
+`--extra-substituters` and its own key with `--extra-trusted-public-keys`, and
+only for a cache whose key you trust. Building from source needs no cache:
+without the Skal substituter Nix builds the outputs locally and substitutes
+only the upstream inputs. To force that while the Skal cache is configured,
+override the substituter list:
+
+```sh
+nix build --option substituters 'https://cache.nixos.org' \
+  'path:.#checks.x86_64-linux.bootstrap-state'
+```
+
+The source identity of a build is the Git commit it was evaluated from. A
+`path:` reference carries no revision metadata, so record the commit next to
+the build output:
+
+```sh
+git rev-parse HEAD
+```
+
+CI records the evaluated revision in the job summary of every run. A `path:`
+reference copies the whole working tree, including ignored and untracked
+files, so evaluate a clean checkout: a token, a kubeconfig or any other
+secret in the tree becomes part of the flake source. Skal declares no
+secret-bearing derivation, and provisioned credentials never belong in the
+repository.
+
 ### Known limitations
 
 - Initial implementation only: one IPv4 control plane and joined workers; no
@@ -260,11 +312,14 @@ The record distinguishes five outcomes and never collapses one into another.
 | `running` | The intent is recorded and the side effects are in progress. | Wait, and read the journal of `skal-bootstrap.service` and `skal-worker-ready.service`. |
 | `completed` | The worker read its own Node object back from the API server and it matched. | None. |
 | `failed` | The attempt failed. | Fix the cause, then re-run `systemctl restart skal-bootstrap.service` with the same identity. The failure evidence is archived under `previous_operations`, never overwritten. |
-| `recovery_required` | The state is inconsistent: the registered node identity changed or disappeared, the established credentials are missing or were rejected, or an enrollment with a different identity was refused. | Explicit recovery only. A new enrollment with a different identity is refused; restore the expected state or decommission the node deliberately. |
+| `recovery_required` | The state is inconsistent: the registered node identity changed or disappeared, the established credentials are missing or were rejected, or an enrollment with a different identity was refused. | Explicit recovery only, except for a refused identity change: re-run the enrollment with the recorded identity to continue. Every other recovery reason, including a missing node, a rejected credential and an inconsistent observation, stays refused. Restore the expected state or decommission the node deliberately. |
 
-A retry with the same identity is allowed after `failed` and is refused after
-`recovery_required`. A refused start is persisted as `recovery_required`, so the
-record always names the outcome an operator has to act on. The same node-local
+A retry with the same identity is allowed after `failed`. After
+`recovery_required` it is refused, with one exception: an escalation whose
+reason is `identity_changed` is resumed when the enrollment is re-run with the
+recorded identity, and the escalation is archived under `previous_operations`.
+A refused start is persisted as `recovery_required`, so the record always names
+the outcome an operator has to act on. The same node-local
 lock that serializes bootstrap also serializes lifecycle transitions, so a
 lifecycle transition cannot interleave with bootstrap state initialization. A
 retry also tolerates a crash between the cluster-side registration and the

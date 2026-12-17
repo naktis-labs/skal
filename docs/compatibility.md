@@ -20,6 +20,7 @@ overrides packages has a different baseline.
 | Dimension | Baseline / status |
 | --- | --- |
 | Host | NixOS `27.05pre-git`; nixpkgs `0e38b80e89954d74990f056730ca713b6d95cdd6`; x86_64 Linux |
+| Virtualization | The VM fixtures require KVM. Nested virtualization inside a sandbox or a hypervisor without nested-virtualization support is not supported and could not be validated for this baseline. |
 | Kubernetes | `kubernetes_1_36`, API server version 1.36.4; overlay `8bb3b07b4479562cab0ce3802d648ae0e5b3cd67` |
 | Datastore | etcd 3.6.17, one local member |
 | Runtime | containerd 2.4.1, crun 1.31, nix-snapshotter 0.3.0 at `8e875fb8eeb28947e2b4c3e7552f511d8d1f405a` |
@@ -29,6 +30,23 @@ overrides packages has a different baseline.
 | Lifecycle metadata | Operation record schema `1` under `/var/lib/skal/worker-lifecycle`, with the phases `pending`, `running`, `completed`, `failed` and `recovery_required`. The schema is internal and unpublished; a record with an unknown schema version blocks every mutation and reports `recovery_required`. |
 | Worker enrollment | **Experimental.** The read-only preflight, the durable operation record and the authenticated observation are covered by the offline check. The multi-node VM fixture that exercises the full join is not a receipt for this revision. |
 | Out of scope | HA, external etcd, control-plane join, Kine, IPv6/dual-stack, migration and alternate runtime classes are unsupported by this prototype. |
+
+## Provenance
+
+The committed `flake.lock` pins every build-time input, and the generated
+`flake.nix` is verified to be current by the `check-flake-file` check. The
+official substituter is `https://skal.cachix.org` with the trusted key
+`skal.cachix.org-1:kjD+hV0OT/Jv65DVRVXZ2lyNlhmvLifHxwVly/LXCVw=`; Nix verifies
+every downloaded path against that key. See
+[the release provenance section](../README.md#release-provenance) for how to
+select another trusted cache or to build from source.
+
+A `path:` evaluation carries no revision metadata. CI records the evaluated
+commit in the job summary of every run; a local evaluation must record
+`git rev-parse HEAD` next to the build output to make the receipt traceable.
+A `path:` reference also copies ignored and untracked files, so it must be
+evaluated from a clean checkout: a secret in the working tree becomes part of
+the flake source.
 
 ## Evidence and limits
 

@@ -26,6 +26,10 @@ jobs:
           repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
+      - name: Record the evaluated revision
+        run: |
+          revision=$(git rev-parse HEAD)
+          echo "Skal revision: $revision" >> "$GITHUB_STEP_SUMMARY"
       - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31
         with:
           extra_nix_config: |
@@ -63,6 +67,10 @@ jobs:
           repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
+      - name: Record the evaluated revision
+        run: |
+          revision=$(git rev-parse HEAD)
+          echo "Skal revision: $revision" >> "$GITHUB_STEP_SUMMARY"
       - name: Enable KVM for the Nix build users
         run: |
           test -c /dev/kvm
@@ -96,6 +104,10 @@ jobs:
           repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
+      - name: Record the evaluated revision
+        run: |
+          revision=$(git rev-parse HEAD)
+          echo "Skal revision: $revision" >> "$GITHUB_STEP_SUMMARY"
       - name: Enable KVM for the Nix build users
         run: |
           test -c /dev/kvm
