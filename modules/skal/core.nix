@@ -14,6 +14,10 @@
       worker = cfg.role == "worker";
       stateDir = "/var/lib/kubernetes";
       etcdDir = "/var/lib/etcd";
+      # ADR-0018/ADR-0019: Skal-owned lifecycle metadata lives outside the
+      # bootstrap state directory, whose mere existence is meaningful to the
+      # initialization guard in worker-bootstrap.sh.
+      workerLifecycleDir = "/var/lib/skal/worker-lifecycle";
       pkiDir = "${stateDir}/pki";
       runtimeEndpoint = "unix:///run/containerd/containerd.sock";
       snapshotterSocket = "/run/nix-snapshotter/nix-snapshotter.sock";
@@ -390,6 +394,11 @@
         systemd.tmpfiles.rules = [
           "d /etc/cni/net.d - - - -"
           "d /etc/containerd/certs.d - - - -"
+        ] ++ lib.optionals worker [
+          # The lifecycle record directory is created by systemd so that its
+          # ownership and mode are explicit and independent of the operator's
+          # /var/lib/skal provisioning.
+          "d ${workerLifecycleDir} 0700 root root -"
         ];
 
         environment.systemPackages = [
@@ -499,11 +508,14 @@
           wants = [ "network-online.target" ];
           path = [
             k8s.kubeadm
+            k8s.kubectl
+            pkgs.bash
             pkgs.coreutils
             pkgs.diffutils
             pkgs.findutils
             pkgs.jq
             pkgs.openssl
+            pkgs.python3
             pkgs.util-linux
           ];
           serviceConfig = {
@@ -517,8 +529,17 @@
               echo "Skal requires cgroups v2" >&2
               exit 1
             fi
-            ${if worker then "" else "exec"} ${pkgs.bash}/bin/bash ${if worker then ../../lib/skal/worker-bootstrap.sh else ../../lib/skal/bootstrap.sh} ${lib.escapeShellArgs (if worker then [
-              stateDir "/var/lib/kubelet" etcdDir (toString workerIdentity) cfg.bootstrap.kubeconfigFile
+            ${if worker then "" else "exec"} ${pkgs.bash}/bin/bash ${if worker then ../../lib/skal/worker-enroll.sh else ../../lib/skal/bootstrap.sh} ${lib.escapeShellArgs (if worker then [
+              stateDir
+              "/var/lib/kubelet"
+              etcdDir
+              (toString workerIdentity)
+              cfg.bootstrap.kubeconfigFile
+              workerLifecycleDir
+              cfg.bootstrap.clientCAFile
+              cfg.nodeName
+              kubernetesVersion
+              "${k8s.kubectl}/bin/kubectl"
             ] else [
               stateDir
               etcdDir
@@ -527,12 +548,6 @@
               (toString clusterConfig)
               "/var/lib/kubelet"
             ])}
-            ${lib.optionalString worker ''
-              if [ ! -e ${stateDir}/status/established ]; then
-                ${k8s.kubectl}/bin/kubectl config view --raw --minify --kubeconfig ${lib.escapeShellArg cfg.bootstrap.kubeconfigFile} -o json |
-                  ${pkgs.bash}/bin/bash ${../../lib/skal/worker-trust.sh} ${lib.escapeShellArg cfg.bootstrap.clientCAFile}
-              fi
-            ''}
           '';
         };
 
@@ -587,11 +602,31 @@
           requires = [ "kubelet.service" ];
           after = [ "kubelet.service" ];
           partOf = [ "kubelet.service" ];
+          path = [
+            k8s.kubectl
+            pkgs.bash
+            pkgs.coreutils
+            pkgs.jq
+            pkgs.python3
+          ];
           serviceConfig = { Type = "oneshot"; Restart = "on-failure"; RestartSec = 30; TimeoutStartSec = 720; };
           unitConfig.StartLimitIntervalSec = 0;
           script = ''
             while [ ! -s ${stateDir}/kubelet.conf ] || [ ! -s /var/lib/kubelet/pki/kubelet-client-current.pem ]; do sleep 2; done
-            touch ${stateDir}/status/established
+            SKAL_WORKER_PREFLIGHT=${../../lib/skal/worker-preflight.py}
+            SKAL_WORKER_LIFECYCLE=${../../lib/skal/worker-lifecycle.py}
+            SKAL_WORKER_OBSERVE=${../../lib/skal/worker-observe.py}
+            SKAL_WORKER_BOOTSTRAP=${../../lib/skal/worker-bootstrap.sh}
+            export SKAL_WORKER_PREFLIGHT SKAL_WORKER_LIFECYCLE SKAL_WORKER_OBSERVE SKAL_WORKER_BOOTSTRAP
+            exec ${pkgs.bash}/bin/bash ${../../lib/skal/worker-ready.sh} ${lib.escapeShellArgs [
+              stateDir
+              "/var/lib/kubelet"
+              workerLifecycleDir
+              cfg.bootstrap.clientCAFile
+              cfg.nodeName
+              "${k8s.kubectl}/bin/kubectl"
+              ""
+            ]}
           '';
         };
 

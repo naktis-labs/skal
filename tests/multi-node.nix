@@ -142,13 +142,16 @@ in
         worker.succeed("systemctl reset-failed skal-bootstrap.service kubelet.service || true")
         worker.fail("systemctl start skal-bootstrap.service")
         worker.succeed("systemctl is-failed --quiet skal-bootstrap.service")
-        worker.succeed("journalctl -u skal-bootstrap.service --no-pager | grep -F 'bootstrap trust and kubelet client CA differ'")
+        worker.succeed("journalctl -u skal-bootstrap.service --no-pager | grep -F 'bootstrap CA does not match provisioned CA'")
+        # The read-only preflight runs before any persistent state is created.
+        worker.fail("test -e /var/lib/skal/worker-lifecycle/operation.json")
         control.succeed(f"{k} get csr -o json | jq -e '[.items[] | select(.spec.username | startswith(\"system:bootstrap:\"))] | length == 0'")
         control.fail(f"{k} get node worker")
         worker.succeed("systemctl stop kubelet.service; cp /var/lib/skal/good.conf /var/lib/skal/bad-token.conf; kubectl config --kubeconfig=/var/lib/skal/bad-token.conf set-credentials bootstrap --token=abcdef.0123456789abcdef >/dev/null; cp /var/lib/skal/bad-token.conf /var/lib/skal/bootstrap.conf")
         worker.fail("kubectl --kubeconfig=/var/lib/skal/bad-token.conf get nodes --request-timeout=10s")
         worker.succeed("touch /var/lib/skal/enrollment-enabled; systemctl reset-failed skal-bootstrap.service kubelet.service || true; systemctl start --no-block kubelet.service")
-        worker.wait_until_succeeds("journalctl -u kubelet.service --no-pager | grep -i unauthorized", timeout=timedelta(seconds=90))
+        worker.wait_until_succeeds("journalctl -u skal-bootstrap.service --no-pager | grep -i -E 'rejected by the API server|lacks required CSR authorization'", timeout=timedelta(seconds=180))
+        worker.fail("test -e /var/lib/skal/worker-lifecycle/operation.json")
         control.succeed(f"{k} get csr -o json | jq -e '[.items[] | select(.spec.username | startswith(\"system:bootstrap:\"))] | length == 0'")
         control.fail(f"{k} get node worker")
         worker.succeed("systemctl stop kubelet.service; cp /var/lib/skal/good.conf /var/lib/skal/bootstrap.conf; rm -f /var/lib/skal/good.conf /var/lib/skal/bad-ca.conf /var/lib/skal/bad-token.conf /var/lib/skal/wrong.key /var/lib/skal/wrong.crt")
@@ -212,6 +215,16 @@ in
             f"{k} exec {pod['metadata']['name']} -- /bin/busybox true",
             timeout=timedelta(seconds=180),
         )
+
+    with subtest("Enrollment is recorded and verified against the cluster"):
+        worker.wait_until_succeeds("test -e /var/lib/kubernetes/status/established", timeout=timedelta(seconds=180))
+        record = json.loads(worker.succeed("cat /var/lib/skal/worker-lifecycle/operation.json"))
+        assert record["kind"] == "worker-enrollment"
+        assert record["outcome"] == "completed"
+        assert record["identity"]["node"] == "worker"
+        assert record["evidence"]["node_uid"] == node_uid
+        assert record["evidence"]["node"] == "worker"
+        assert "token" not in json.dumps(record)
 
     with subtest("Worker identity survives service restart and reboot"):
         worker.wait_until_succeeds("test -e /var/lib/kubernetes/status/established", timeout=timedelta(seconds=90))

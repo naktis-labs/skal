@@ -165,9 +165,10 @@ non-destructive rejection of existing or incomplete state.
   default snapshotter also handles conventional OCI images. Workload-level
   restriction of Nix image references is not implemented; do not treat this
   prototype as a hardened multi-tenant host.
-- No declared compatibility matrix until the VM check has actually passed.
-  Existing persistent state is never intentionally reinitialized by the
-  module. Recovery from interrupted transitions still requires operator review.
+- See the [compatibility matrix](docs/compatibility.md) for pinned component
+  versions and the limits of available test evidence. Existing persistent
+  state is never intentionally reinitialized by the module. Recovery from
+  interrupted transitions still requires operator review.
 
 ## Experimental worker enrollment
 
@@ -175,8 +176,26 @@ This increment is intended for a fresh machine, not migration from k3s or
 adoption of an existing Kubernetes node. On the existing Skal control plane,
 set `services.skal.bootstrap.allowWorkerJoin = true;` and activate the new
 configuration. It enables bootstrap-token authentication and grants token
-identities permission to submit CSRs, not automatic initial approval. On a
-fresh worker configure:
+identities permission to submit CSRs, not automatic initial approval. The
+worker-bootstrap ClusterRoleBinding is applied only once per cluster, tracked
+by `/var/lib/kubernetes/status/worker-bootstrap-enabled`; setting the option
+again does not recreate a revoked or missing binding. Setting the option to
+false disables bootstrap-token authentication but does not delete the binding.
+Changing the option changes the API server static-pod manifest and causes an
+API server restart; plan for temporary API unavailability.
+
+To re-enable enrollment after revocation or a restore, first verify cluster
+identity, restored state, the existing binding and your intended access policy.
+Set the option true and activate it, allowing the API server to restart if its
+manifest changes. If `skal:worker-bootstrap-requests` is absent, explicitly
+recreate the ClusterRoleBinding with role `system:node-bootstrapper` and group
+`system:bootstrappers` using trusted administrative credentials and reviewed
+RBAC configuration. Do not remove the marker to force reapplication. Verify
+the binding and token authentication before issuing a short-lived token;
+inspect and approve CSRs as described below. Restoring a marker without the
+binding will not automatically restore enrollment permissions.
+
+On a fresh worker configure:
 
 ```nix
 services.skal = {
@@ -194,9 +213,49 @@ starting `skal-bootstrap.service`. The kubeconfig must be owned by root, mode
 `0600`, contain a token and an HTTPS endpoint with the cluster CA embedded,
 and the embedded CA must match the separately provisioned CA. The endpoint
 must match a subject alternative name in the API server certificate. Neither
-file's contents belong in Nix configuration or the Nix store. Restrict access
+file's contents belong in Nix configuration or the Nix store. The bootstrap
+kubeconfig path itself is recorded in worker identity: changing
+`bootstrap.kubeconfigFile` on an established worker is rejected and requires
+explicit recovery, even after the credential file has been removed. Restrict access
 to the API and kubelet ports; configure a suitable multi-node CNI and routing
 on every node. Skal does not install a CNI, DNS, or kube-proxy.
+
+### Enrollment preflight and lifecycle record
+
+Enrollment runs in three stages, and each stage is observable.
+
+1. **Read-only preflight.** `skal-bootstrap.service` first inspects the
+   existing local state, the bootstrap kubeconfig, the embedded CA, the API
+   server version and the token's authorization to submit CSRs. It changes
+   nothing on disk and contacts the API server only with read requests. A
+   failed check stops enrollment before any persistent state is created and
+   reports the reason, for example `bootstrap CA does not match provisioned
+   CA` or `bootstrap token lacks required CSR authorization`. Checks that
+   cannot be performed, such as whether the node name is already taken, are
+   reported as unknown rather than as success.
+2. **Intent, then registration.** The preflight must pass before the worker
+   creates its local state. The enrollment intent is then recorded before the
+   kubelet contacts the cluster. The record is a versioned JSON document at
+   `/var/lib/skal/worker-lifecycle/operation.json`, owned by root with mode
+   `0600` in a `0700` directory. It holds the operation identifier, the
+   operation kind, the node and target identity, a non-secret fingerprint of
+   the desired configuration, the phase, the outcome, timestamps and a
+   bounded history. It never contains tokens, keys or certificate bodies.
+   Inspect it with `cat /var/lib/skal/worker-lifecycle/operation.json`.
+3. **Authoritative completion.** `skal-worker-ready.service` completes the
+   enrollment only after the worker has read its own Node object back from
+   the API server using the worker's own client certificate, and only writes
+   `/var/lib/kubernetes/status/established` afterwards. A certificate on disk
+   is not evidence of registration. If the observed node UID differs from the
+   UID already recorded, the enrollment stops as a recovery error instead of
+   adopting the new object.
+
+The record distinguishes `running`, `completed` and `failed` outcomes. A
+failed operation is retried by re-running the service with the same identity;
+the failure evidence is archived rather than overwritten. A changed identity
+is refused as a recovery case. The same node-local lock that serializes
+bootstrap also serializes lifecycle transitions, so a lifecycle transition
+cannot interleave with bootstrap state initialization.
 
 Create a short-lived authentication token on the control plane using
 `kubeadm token create --kubeconfig /var/lib/kubernetes/admin.conf --ttl 30m --usages authentication`.
@@ -217,7 +276,8 @@ alone cannot establish which node submitted a request. Revocation of the token
 does not revoke certificates already issued.
 
 After enrollment remove the token and bootstrap kubeconfig; retain the trusted
-CA and `/var/lib/kubernetes` and `/var/lib/kubelet` state. Client certificates
+CA, `/var/lib/kubernetes`, `/var/lib/kubelet` and `/var/lib/skal/worker-lifecycle`
+state. Client certificates
 rotate using Kubernetes' native mechanism; serving certificate renewals need
 manual CSR approval. Provision a replacement token if a partial join's token
 expires. An expired or missing established client credential or changed node identity is a

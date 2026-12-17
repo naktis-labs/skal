@@ -1,0 +1,43 @@
+# Compatibility
+
+This prototype is not production-ready. [ADR-0022](adr/0022-supported-configurations.md)
+is proposed; this matrix records available evidence, not a release guarantee.
+
+- **Tested:** the applicable acceptance checks passed for the exact documented
+  combination and revision, with a traceable result.
+- **Experimental:** implemented or configurable but not fully validated for
+  the documented combination. An untested override is not necessarily incompatible.
+- **Unsupported:** known incompatible or outside the current implementation's scope.
+
+## Current pinned baseline
+
+The following is an **experimental**, configured baseline, not a claim that a VM
+run passed. Versions were evaluated from the inputs in `flake.lock` on
+`x86_64-linux`, with the Kubernetes overlay and default packages, at Skal
+revision `0bc54e0` (plus local documentation changes). A caller that makes
+`nixpkgs` follow another input or overrides packages has a different baseline.
+
+| Dimension | Baseline / status |
+| --- | --- |
+| Host | NixOS `27.05pre-git`; nixpkgs `0e38b80e89954d74990f056730ca713b6d95cdd6`; x86_64 Linux |
+| Kubernetes | `kubernetes_1_36`, API server version 1.36.4; overlay `8bb3b07b4479562cab0ce3802d648ae0e5b3cd67` |
+| Datastore | etcd 3.6.17, one local member |
+| Runtime | containerd 2.4.1, crun 1.31, nix-snapshotter 0.3.0 at `8e875fb8eeb28947e2b4c3e7552f511d8d1f405a` |
+| Topology | One control plane, optionally joined workers; experimental |
+| Network | IPv4; no CNI, DNS or kube-proxy installed by Skal. VM fixtures supply their own bridge CNI. |
+| Upgrades and skew | No supported component upgrades, rollback transitions or node skew are established; version changes are rejected for recorded identity. |
+| Out of scope | HA, external etcd, control-plane join, Kine, IPv6/dual-stack, migration and alternate runtime classes are unsupported by this prototype. |
+
+## Evidence and limits
+
+The workflow in [checks.yml](../.github/workflows/checks.yml) defines evaluation,
+bootstrap regression and single-node and multi-node KVM VM jobs. The fixtures
+in [single-node.nix](../tests/single-node.nix) and
+[multi-node.nix](../tests/multi-node.nix) describe intended integration coverage,
+including their test CNI. A workflow definition or fixture is not a successful
+run receipt. No matching successful VM receipt was found in the repository for
+this revision and pinned baseline, so **no configuration is classified as
+tested here**. Record a successful CI run or equivalent receipt, exact revision,
+input pins and component versions before promoting a combination. No
+conformance, production-readiness or zero-downtime claim is made. Upstream
+support lifecycles have not been assessed for this baseline.
