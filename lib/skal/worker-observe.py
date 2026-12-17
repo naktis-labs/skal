@@ -21,7 +21,24 @@ NODE_UID_CHANGED = 'node_uid_changed'
 UNAUTHORIZED = 'unauthorized'
 FORBIDDEN = 'forbidden'
 UNAVAILABLE = 'unavailable'
+TRUST_FAILED = 'trust_failed'
 INCONSISTENT = 'inconsistent'
+
+# A certificate the worker does not trust is permanent: repeating the request
+# cannot make the worker trust the API server. These markers name the TLS and
+# certificate failures that a transport failure must not be mistaken for.
+TRUST_MARKERS = (
+    'x509:',
+    'certificate signed by unknown authority',
+    'certificate verify failed',
+    'certificate has expired',
+    'certificate is not valid',
+    'certificate is valid for',
+    'bad certificate',
+    'certificate chain',
+    'authority that is not trusted',
+    'unable to load client certificate',
+)
 
 
 class Observation(Exception):
@@ -35,6 +52,8 @@ def classify(stderr):
         return UNAUTHORIZED
     if 'forbidden' in text:
         return FORBIDDEN
+    if any(marker in text for marker in TRUST_MARKERS):
+        return TRUST_FAILED
     if 'notfound' in text or 'not found' in text:
         return NODE_NOT_FOUND
     return UNAVAILABLE

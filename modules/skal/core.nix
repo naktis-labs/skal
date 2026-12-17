@@ -126,6 +126,14 @@
         };
       };
 
+      # The worker enrollment repeats itself while the control plane is only
+      # transiently unavailable. The control plane bootstrap is unchanged.
+      bootstrapCommand =
+        if worker then
+          "${pkgs.bash}/bin/bash ${../../lib/skal/worker-enroll-retry.sh} ${pkgs.bash}/bin/bash ${../../lib/skal/worker-enroll.sh}"
+        else
+          "${pkgs.bash}/bin/bash ${../../lib/skal/bootstrap.sh}";
+
       kubeletConfig = pkgs.writeText "skal-kubelet.json" (
         builtins.toJSON (
           lib.recursiveUpdate {
@@ -553,6 +561,20 @@
             Type = "oneshot";
             RemainAfterExit = true;
             UMask = "0077";
+          } // lib.optionalAttrs worker {
+            # A transient control-plane outage must not leave the worker
+            # without a kubelet. The enrollment is repeated while the outage
+            # lasts, and the direct restart keeps the dependent kubelet
+            # waiting for the enrollment instead of failing with it.
+            Restart = "on-failure";
+            RestartSec = 30;
+            RestartMode = "direct";
+            # A permanent failure is not repeated: the unit fails and the
+            # dependent kubelet does not start.
+            RestartPreventExitStatus = [ "1" ];
+            # The activation is bounded, so an enrollment that never resolves
+            # ends in a failure instead of an endless wait.
+            TimeoutStartSec = 1800;
           };
           script = ''
             set -o pipefail
@@ -567,7 +589,7 @@
               SKAL_WORKER_BOOTSTRAP=${../../lib/skal/worker-bootstrap.sh}
               export SKAL_WORKER_PREFLIGHT SKAL_WORKER_LIFECYCLE SKAL_WORKER_OBSERVE SKAL_WORKER_BOOTSTRAP
             ''}
-            ${if worker then "" else "exec"} ${pkgs.bash}/bin/bash ${if worker then ../../lib/skal/worker-enroll.sh else ../../lib/skal/bootstrap.sh} ${lib.escapeShellArgs (if worker then [
+            exec ${bootstrapCommand} ${lib.escapeShellArgs (if worker then [
               stateDir
               "/var/lib/kubelet"
               etcdDir

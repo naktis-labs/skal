@@ -22,6 +22,7 @@
       SKAL_WORKER_ENROLL=${../../lib/skal/worker-enroll.sh} \
       SKAL_WORKER_READY=${../../lib/skal/worker-ready.sh} \
       SKAL_WORKER_LIFECYCLE=${../../lib/skal/worker-lifecycle.py} python3 ${../../tests/test-worker-enroll.py}
+      SKAL_WORKER_ENROLL_RETRY=${../../lib/skal/worker-enroll-retry.sh} python3 ${../../tests/test-worker-enroll-retry.py}
       touch "$out"
     '';
   };

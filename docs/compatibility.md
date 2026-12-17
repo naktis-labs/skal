@@ -28,7 +28,7 @@ overrides packages has a different baseline.
 | Network | IPv4; no CNI, DNS or kube-proxy installed by Skal. VM fixtures supply their own bridge CNI. |
 | Upgrades and skew | No supported component upgrades, rollback transitions or node skew are established; version changes are rejected for recorded identity. |
 | Lifecycle metadata | Operation record schema `1` under `/var/lib/skal/worker-lifecycle`, with the phases `pending`, `running`, `completed`, `failed` and `recovery_required`. The schema is internal and unpublished; a record with an unknown schema version blocks every mutation and reports `recovery_required`. |
-| Worker enrollment | **Experimental.** The read-only preflight, the durable operation record and the authenticated observation are covered by the offline check. The preflight is also runnable on its own as `skal-worker-preflight`, and the record through `skal-worker-lifecycle status`. The multi-node VM fixture that exercises the full join is not a receipt for this revision. |
+| Worker enrollment | **Experimental.** The read-only preflight, the durable operation record and the authenticated observation are covered by the offline check. The preflight is also runnable on its own as `skal-worker-preflight`, and the record through `skal-worker-lifecycle status`. The preflight reports `ready`, `blocked` or `retryable`; only `retryable` is repeated, and the worker unit repeats that attempt while the dependent kubelet waits for it. The multi-node VM fixture that exercises the full join is not a receipt for this revision. |
 | Out of scope | HA, external etcd, control-plane join, Kine, IPv6/dual-stack, migration and alternate runtime classes are unsupported by this prototype. |
 
 ## Provenance
@@ -63,7 +63,16 @@ conformance, production-readiness or zero-downtime claim is made. Upstream
 support lifecycles have not been assessed for this baseline.
 
 The offline check `nix build path:.#checks.x86_64-linux.bootstrap-state` covers
-the bootstrap, worker bootstrap, trust, preflight, lifecycle, observation and
-enrollment suites. It is a unit-level receipt for the node-local helpers only;
-it exercises no cluster, no API server and no kubelet, so it is not evidence
-for the VM integration.
+the bootstrap, worker bootstrap, trust, preflight, lifecycle, observation,
+enrollment and enrollment retry suites. It is a unit-level receipt for the
+node-local helpers only; it exercises no cluster, no API server and no kubelet,
+so it is not evidence for the VM integration.
+
+The offline check `nix build path:.#checks.x86_64-linux.worker-bootstrap` renders
+the bootstrap unit of the worker and of the control plane from the module and
+asserts the recovery policy: the worker enrollment is repeated through the
+retry wrapper, the worker unit restarts a transient failure and keeps the
+dependent kubelet waiting for it, a permanent failure is not restarted, and the
+control plane bootstrap is unchanged. It renders units only; it starts no
+systemd unit and therefore is not evidence that the unit behaves as asserted
+in a running system.

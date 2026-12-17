@@ -288,6 +288,11 @@ Enrollment runs in three stages, and each stage is observable.
    node lock is held, so a concurrent enrollment cannot interleave between
    the plan and the recorded intent. The same validation runs on demand as
    `skal-worker-preflight`, outside activation, for maintenance planning.
+   The plan reports one of three outcomes: `ready`, `blocked` or `retryable`.
+   A `retryable` outcome means the control plane could not be reached: the
+   endpoint, the trust material and the token were not at fault, and the
+   enrollment may be repeated without operator action. Every other outcome
+   blocks the enrollment and fails closed.
 2. **Intent, then registration.** The preflight must pass before the worker
    creates its local state. The enrollment intent is then recorded before the
    kubelet contacts the cluster. The record is a versioned JSON document at
@@ -332,6 +337,29 @@ runs. While the API server is unreachable it fails and retries, and the unit
 therefore reports a failure during an outage even though the recorded evidence
 is intact and unchanged. A replaced node, a rejected credential or a missing
 node is not an outage: those are recovery cases and are recorded as such.
+
+### Transient control-plane outages
+
+The worker enrollment tells a transient outage from a permanent failure, and
+only the transient one is repeated.
+
+| Condition | Enrollment result | Effect |
+| --- | --- | --- |
+| The API server cannot be reached, or answers with a rate limit or a server error | transient, exit status `75` | The enrollment is repeated while the outage lasts. The kubelet starts as soon as the enrollment succeeds. |
+| The CA is not trusted, the credential is rejected, the configuration or the local state is wrong, or the enrollment needs explicit recovery | permanent, exit status `1` | The enrollment stops. The worker fails closed and the kubelet does not start. |
+
+A transient failure decides nothing and records nothing: the repeated
+enrollment keeps the same operation identifier and the same evidence, and it
+does not archive an earlier attempt. The retry budget is
+`SKAL_WORKER_ENROLL_ATTEMPTS` attempts, three by default, with a pause of
+`SKAL_WORKER_ENROLL_RETRY_DELAY` seconds, twenty by default, between them. A
+budget that is not a number fails closed. When the budget is used up the
+service repeats the enrollment itself after thirty seconds, so the worker
+keeps waiting for the control plane and the kubelet waits with it instead of
+failing with it. A permanent failure is not repeated: the unit fails and the
+dependent kubelet does not start. Every activation is bounded to thirty
+minutes, so no single attempt can run forever. The control plane bootstrap is
+not affected by any of this.
 
 Inspect the record without the API server:
 

@@ -89,6 +89,25 @@ esac
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(json.loads(result.stdout)['error'], 'unavailable')
 
+    def test_a_rejected_connection_reports_unavailable(self):
+        # A refused connection is a transport failure: the API server may come
+        # back, so the caller may repeat the request.
+        result = self.observe(node_error='Unable to connect to the server: dial tcp 10.0.0.1:6443: connect: connection refused')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(json.loads(result.stdout)['error'], 'unavailable')
+
+    def test_an_untrusted_certificate_reports_a_permanent_code(self):
+        # A certificate the worker does not trust is permanent: repeating the
+        # request cannot make the worker trust the API server.
+        result = self.observe(node_error='Unable to connect to the server: x509: certificate signed by unknown authority')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(json.loads(result.stdout)['error'], 'trust_failed')
+
+    def test_an_expired_certificate_reports_a_permanent_code(self):
+        result = self.observe(node_error='Unable to connect to the server: x509: certificate has expired or is not yet valid')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(json.loads(result.stdout)['error'], 'trust_failed')
+
     def test_rejected_credential_reports_unauthorized(self):
         result = self.observe(node_error='error: You must be logged in to the server (Unauthorized)')
         self.assertNotEqual(result.returncode, 0)

@@ -16,6 +16,16 @@ class Preflight(unittest.TestCase):
         self.root = Path(self.tmp.name)
         self.fake = self.root / "kubectl"
         self.fake.write_text('''#!/bin/sh
+if [ -n "$FAIL_COMMAND" ]; then
+  case "$*" in
+    *"$FAIL_COMMAND"*) echo "$FAIL_MESSAGE" >&2; exit "${FAIL_CODE:-1}";;
+  esac
+fi
+if [ -n "$HANG_COMMAND" ]; then
+  case "$*" in
+    *"$HANG_COMMAND"*) exec sleep "${HANG_SECONDS:-30}";;
+  esac
+fi
 case "$*" in
  *"config view"*) printf '%s' "$CONFIG";;
  *"get --raw=/version"*) printf '%s' "$VERSION";;
@@ -34,8 +44,16 @@ esac
         import base64
         self.config = json.dumps({"clusters": [{"cluster": {"server": "https://cluster:6443", "certificate-authority-data": base64.b64encode(b"test-ca").decode()}}], "users": [{"user": {"token": "secret"}}]})
 
-    def run_plan(self, version='v1.36.4', auth='yes', desired='1.36.4', whoami=None):
-        return subprocess.run(['python3', str(SCRIPT), '--kubeconfig', str(self.cred), '--ca', str(self.ca), '--node', 'worker', '--version', desired, '--kubectl', str(self.fake), '--state', str(self.root / 'state'), '--identity', str(self.root / 'identity'), '--kubelet-state', str(self.root / 'kubelet'), '--etcd-state', str(self.root / 'etcd')], env=dict(os.environ, CONFIG=self.config, VERSION=json.dumps({'gitVersion': version}), AUTH=auth, WHOAMI=json.dumps(whoami or {'status': {'userInfo': {'username': 'system:bootstrap:abcdef', 'groups': ['system:bootstrappers']}}})), capture_output=True, text=True)
+    def run_plan(self, version='v1.36.4', auth='yes', desired='1.36.4', whoami=None, timeout=None, **environment):
+        command = ['python3', str(SCRIPT), '--kubeconfig', str(self.cred), '--ca', str(self.ca),
+                   '--node', 'worker', '--version', desired, '--kubectl', str(self.fake),
+                   '--state', str(self.root / 'state'), '--identity', str(self.root / 'identity'),
+                   '--kubelet-state', str(self.root / 'kubelet'), '--etcd-state', str(self.root / 'etcd')]
+        if timeout is not None:
+            command += ['--timeout', str(timeout)]
+        env = dict(os.environ, CONFIG=self.config, VERSION=json.dumps({'gitVersion': version}), AUTH=auth, WHOAMI=json.dumps(whoami or {'status': {'userInfo': {'username': 'system:bootstrap:abcdef', 'groups': ['system:bootstrappers']}}}))
+        env.update(environment)
+        return subprocess.run(command, env=env, capture_output=True, text=True)
 
     def test_valid_plan_has_no_mutation_or_secrets(self):
         before = set(self.root.iterdir())
@@ -144,14 +162,139 @@ esac
         self.fake.chmod(0o700)
         result = self.run_plan()
         self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(json.loads(result.stdout)['error'], 'bootstrap token was rejected by the API server')
+        plan = json.loads(result.stdout)
+        self.assertEqual(plan['error'], 'bootstrap token was rejected by the API server')
+        # A rejected credential is permanent: it is not retried.
+        self.assertEqual(plan['outcome'], 'blocked')
+        self.assertFalse(plan['retryable'])
+        self.assertEqual(result.returncode, 1)
 
-    def test_unreachable_api_reports_generic_failure(self):
-        self.fake.write_text('#!/bin/sh\nexit 7\n')
-        self.fake.chmod(0o700)
+    def test_a_failing_config_command_is_not_retryable(self):
+        # The kubeconfig is read locally: a command that cannot read it is a
+        # local problem and must not be retried as if the API were down.
+        result = self.run_plan(FAIL_COMMAND='config view',
+                               FAIL_MESSAGE='error: error loading config file "bootstrap": invalid configuration')
+        plan = json.loads(result.stdout)
+        self.assertEqual(plan['outcome'], 'blocked')
+        self.assertFalse(plan['retryable'])
+        self.assertEqual(plan['error_code'], 'invalid_config')
+        self.assertEqual(result.returncode, 1)
+
+    def test_an_unreachable_api_is_retryable(self):
+        # A transport failure of an API request says nothing about the
+        # credentials or the local files: the inspection may be repeated.
+        result = self.run_plan(FAIL_COMMAND='get --raw=/version',
+                               FAIL_MESSAGE='The connection to the server cluster:6443 was refused - did you specify the right host or port?')
+        plan = json.loads(result.stdout)
+        self.assertEqual(plan['outcome'], 'retryable')
+        self.assertTrue(plan['retryable'])
+        self.assertEqual(plan['error_code'], 'api_unavailable')
+        self.assertEqual(result.returncode, 75)
+
+    def test_a_timed_out_request_is_retryable(self):
+        result = self.run_plan(timeout=1, HANG_COMMAND='get --raw=/version')
+        plan = json.loads(result.stdout)
+        self.assertEqual(plan['outcome'], 'retryable')
+        self.assertTrue(plan['retryable'])
+        self.assertEqual(plan['error_code'], 'timeout')
+        self.assertEqual(result.returncode, 75)
+
+    def test_a_forbidden_credential_is_not_retryable(self):
+        result = self.run_plan(FAIL_COMMAND='auth can-i',
+                               FAIL_MESSAGE='Error from server (Forbidden): certificatesigningrequests.certificates.k8s.io is forbidden')
+        plan = json.loads(result.stdout)
+        self.assertEqual(plan['outcome'], 'blocked')
+        self.assertFalse(plan['retryable'])
+        self.assertEqual(plan['error_code'], 'credentials_rejected')
+        self.assertEqual(result.returncode, 1)
+
+    def test_a_server_side_error_is_retryable(self):
+        # The API server answered with an error status. That is transient in
+        # the same way an unreachable API server is, and the observer treats
+        # it the same way.
+        result = self.run_plan(FAIL_COMMAND='get --raw=/version',
+                               FAIL_MESSAGE='Error from server (ServiceUnavailable): the server is currently unable to handle the request')
+        plan = json.loads(result.stdout)
+        self.assertEqual(plan['outcome'], 'retryable')
+        self.assertTrue(plan['retryable'])
+        self.assertEqual(plan['error_code'], 'api_unavailable')
+        self.assertEqual(result.returncode, 75)
+
+    def test_a_server_error_status_is_retryable(self):
+        result = self.run_plan(FAIL_COMMAND='get --raw=/version',
+                               FAIL_MESSAGE='Error from server (InternalError): an error on the server has prevented the request from succeeding')
+        plan = json.loads(result.stdout)
+        self.assertEqual(plan['outcome'], 'retryable')
+        self.assertEqual(plan['error_code'], 'api_unavailable')
+
+    def test_a_rate_limited_api_is_retryable(self):
+        result = self.run_plan(FAIL_COMMAND='get --raw=/version',
+                               FAIL_MESSAGE='Error from server (TooManyRequests): please try again later')
+        plan = json.loads(result.stdout)
+        self.assertEqual(plan['outcome'], 'retryable')
+        self.assertEqual(plan['error_code'], 'api_unavailable')
+
+    def test_a_failed_trust_check_is_not_retryable(self):
+        # A certificate the worker does not trust is a trust failure, not an
+        # outage: it must not be retried.
+        result = self.run_plan(FAIL_COMMAND='get --raw=/version',
+                               FAIL_MESSAGE='x509: certificate signed by unknown authority')
+        plan = json.loads(result.stdout)
+        self.assertEqual(plan['outcome'], 'blocked')
+        self.assertFalse(plan['retryable'])
+        self.assertEqual(plan['error_code'], 'trust_failed')
+        self.assertEqual(result.returncode, 1)
+
+    def test_an_expired_server_certificate_is_not_retryable(self):
+        result = self.run_plan(FAIL_COMMAND='get --raw=/version',
+                               FAIL_MESSAGE='x509: certificate has expired or is not yet valid: current time is too late')
+        plan = json.loads(result.stdout)
+        self.assertEqual(plan['outcome'], 'blocked')
+        self.assertEqual(plan['error_code'], 'trust_failed')
+
+    def test_every_failure_reports_a_code(self):
+        cases = (
+            ({'FAIL_COMMAND': 'config view', 'FAIL_MESSAGE': 'error: invalid configuration'}, 'invalid_config', 'blocked'),
+            ({'FAIL_COMMAND': 'get --raw=/version',
+              'FAIL_MESSAGE': 'The connection to the server cluster:6443 was refused'}, 'api_unavailable', 'retryable'),
+            ({'FAIL_COMMAND': 'get --raw=/version',
+              'FAIL_MESSAGE': 'Error from server (ServiceUnavailable): the server is currently unable to handle the request'},
+             'api_unavailable', 'retryable'),
+            ({'FAIL_COMMAND': 'get --raw=/version',
+              'FAIL_MESSAGE': 'x509: certificate signed by unknown authority'}, 'trust_failed', 'blocked'),
+            ({'FAIL_COMMAND': 'auth whoami',
+              'FAIL_MESSAGE': 'error: You must be logged in to the server (Unauthorized)'}, 'credentials_rejected', 'blocked'),
+        )
+        for environment, code, outcome in cases:
+            with self.subTest(code=code, message=environment['FAIL_MESSAGE']):
+                result = self.run_plan(**environment)
+                plan = json.loads(result.stdout)
+                self.assertEqual(plan['outcome'], outcome)
+                self.assertTrue(plan['error_code'])
+                self.assertEqual(plan['error_code'], code)
+
+    def test_a_local_check_failure_reports_a_code(self):
+        (self.root / 'state').mkdir()
         result = self.run_plan()
-        self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(json.loads(result.stdout)['error'], 'preflight input or API request failed')
+        plan = json.loads(result.stdout)
+        self.assertEqual(plan['outcome'], 'blocked')
+        self.assertEqual(plan['error'], 'unmanaged or inconsistent worker state')
+        self.assertTrue(plan['error_code'])
+        self.assertEqual(plan['error_code'], 'invalid_state')
+
+    def test_a_missing_local_file_is_not_retryable(self):
+        self.cred.unlink()
+        result = self.run_plan()
+        plan = json.loads(result.stdout)
+        self.assertEqual(plan['outcome'], 'blocked')
+        self.assertFalse(plan['retryable'])
+        self.assertEqual(plan['error_code'], 'invalid_config')
+        self.assertEqual(result.returncode, 1)
+
+    def test_a_transient_failure_reports_no_api_output(self):
+        result = self.run_plan(FAIL_COMMAND='get --raw=/version',
+                               FAIL_MESSAGE='dial tcp 192.0.2.1:6443: connect: connection refused token=super-secret')
+        self.assertNotIn('super-secret', result.stdout + result.stderr)
 
     def test_bad_ca_is_blocked(self):
         self.ca.write_text('wrong')
