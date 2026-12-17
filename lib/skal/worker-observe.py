@@ -11,6 +11,7 @@ import argparse
 import base64
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -30,20 +31,79 @@ INCONSISTENT = 'inconsistent'
 TRUST_MARKERS = (
     'x509:',
     'certificate signed by unknown authority',
+    'unknown certificate authority',
     'certificate verify failed',
     'certificate has expired',
     'certificate is not valid',
     'certificate is valid for',
     'bad certificate',
     'certificate chain',
+    'certificate required',
     'authority that is not trusted',
     'unable to load client certificate',
+    'remote error: tls',
+)
+
+# The API server answered with an error status instead of a result. It is
+# transient in the same way an unreachable API server is. The names are the
+# status reasons the API server reports for the 429 and the 5xx range.
+SERVER_ERRORS = (
+    'internalerror',
+    'internalservererror',
+    'unexpectedservererror',
+    'serviceunavailable',
+    'toomanyrequests',
+    'badgateway',
+    'gatewaytimeout',
+    'requesttimeout',
+    'servertimeout',
+    'timeout',
+)
+
+# A transport failure means the request never reached the API server. It is
+# transient: the API server may come back.
+TRANSPORT_MARKERS = (
+    'the connection to the server',
+    'unable to connect to the server',
+    'connection refused',
+    'connection reset',
+    'connection timed out',
+    'dial tcp',
+    'no such host',
+    'no route to host',
+    'network is unreachable',
+    'host is unreachable',
+    'i/o timeout',
+    'handshake timeout',
+    'context deadline exceeded',
+    'client.timeout exceeded',
+    'request canceled',
+    'request timeout',
+    'timed out',
+    'server gave http response to https client',
 )
 
 
 class Observation(Exception):
     def __init__(self, code):
         self.code = code
+
+
+def server_error(text):
+    """Report whether the API server answered with an error status."""
+    match = re.search(r'error from server \((\w+)\)', text)
+    if match:
+        return match.group(1) in SERVER_ERRORS
+    return 'the server is currently unable to handle the request' in text
+
+
+def transport_failure(text):
+    """Report whether the request failed to reach the API server."""
+    if any(marker in text for marker in TRANSPORT_MARKERS):
+        return True
+    # The connection ended before an answer arrived. The marker is matched as
+    # a word of its own, so an unrelated word cannot be mistaken for it.
+    return bool(re.search(r'(?:^|\s)eof(?:\s|$)', text))
 
 
 def classify(stderr):
@@ -54,9 +114,16 @@ def classify(stderr):
         return FORBIDDEN
     if any(marker in text for marker in TRUST_MARKERS):
         return TRUST_FAILED
+    if server_error(text):
+        return UNAVAILABLE
+    if transport_failure(text):
+        return UNAVAILABLE
     if 'notfound' in text or 'not found' in text:
         return NODE_NOT_FOUND
-    return UNAVAILABLE
+    # An error that names no known condition is not a proven outage.
+    # Repeating the request cannot be assumed to change the answer, so the
+    # caller must not treat it as transient.
+    return INCONSISTENT
 
 
 def main():

@@ -356,10 +356,10 @@ does not archive an earlier attempt. The retry budget is
 budget that is not a number fails closed. When the budget is used up the
 service repeats the enrollment itself after thirty seconds, so the worker
 keeps waiting for the control plane and the kubelet waits with it instead of
-failing with it. A permanent failure is not repeated: the unit fails and the
-dependent kubelet does not start. Every activation is bounded to thirty
-minutes, so no single attempt can run forever. The control plane bootstrap is
-not affected by any of this.
+failing with it. A permanent failure is not repeated: the enrollment reports
+it with a plain failure status, the unit fails and the dependent kubelet does
+not start. Every activation is bounded to thirty minutes, so no single attempt
+can run forever. The control plane bootstrap is not affected by any of this.
 
 Inspect the record without the API server:
 

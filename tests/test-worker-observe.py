@@ -108,6 +108,29 @@ esac
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(json.loads(result.stdout)['error'], 'trust_failed')
 
+    def test_a_rejected_client_certificate_reports_a_permanent_code(self):
+        # The API server refuses the worker's own certificate. The message
+        # names no x509 condition, so it must still be a trust failure and not
+        # an unreachable API server.
+        result = self.observe(node_error='remote error: tls: unknown certificate authority')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(json.loads(result.stdout)['error'], 'trust_failed')
+
+    def test_a_server_error_reports_unavailable(self):
+        # The API server answered with an error status. It is transient in the
+        # same way an unreachable API server is.
+        result = self.observe(node_error='Error from server (ServiceUnavailable): the server is currently unable to handle the request')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(json.loads(result.stdout)['error'], 'unavailable')
+
+    def test_an_unclassified_error_is_not_an_outage(self):
+        # An error that names no known condition is not a proven outage.
+        # Repeating the request cannot be assumed to change the answer, so
+        # the caller must not treat it as transient.
+        result = self.observe(node_error='error: the request failed for an unnamed reason')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(json.loads(result.stdout)['error'], 'inconsistent')
+
     def test_rejected_credential_reports_unauthorized(self):
         result = self.observe(node_error='error: You must be logged in to the server (Unauthorized)')
         self.assertNotEqual(result.returncode, 0)

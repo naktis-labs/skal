@@ -108,10 +108,14 @@ class WorkerEnrollRetry(unittest.TestCase):
         self.assertEqual(self.attempts(), 0)
 
     def test_the_retry_does_not_retry_an_unknown_failure(self):
+        # An unexpected status is permanent: it is reported as a plain
+        # failure, so the unit repeats the enrollment only for a transient
+        # condition.
         self.codes_for(2)
         result = self.run_retry()
-        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.returncode, 1)
         self.assertEqual(self.attempts(), 1)
+        self.assertIn('status 2', result.stderr)
 
     def test_no_command_fails_closed(self):
         result = subprocess.run(['bash', str(RETRY)], capture_output=True, text=True)

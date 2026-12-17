@@ -252,6 +252,33 @@ esac
         self.assertEqual(plan['outcome'], 'blocked')
         self.assertEqual(plan['error_code'], 'trust_failed')
 
+    def test_a_rejected_client_certificate_is_not_retryable(self):
+        # The API server refuses the worker's own certificate. The message
+        # names no x509 condition, so it must still be a trust failure.
+        result = self.run_plan(FAIL_COMMAND='get --raw=/version',
+                               FAIL_MESSAGE='remote error: tls: unknown certificate authority')
+        plan = json.loads(result.stdout)
+        self.assertEqual(plan['outcome'], 'blocked')
+        self.assertEqual(plan['error_code'], 'trust_failed')
+        self.assertEqual(result.returncode, 1)
+
+    def test_a_dropped_connection_is_retryable(self):
+        # The connection ended before an answer arrived.
+        result = self.run_plan(FAIL_COMMAND='get --raw=/version',
+                               FAIL_MESSAGE='error: EOF')
+        plan = json.loads(result.stdout)
+        self.assertEqual(plan['outcome'], 'retryable')
+        self.assertEqual(plan['error_code'], 'api_unavailable')
+
+    def test_an_unrelated_word_is_not_a_dropped_connection(self):
+        # The end-of-file marker is matched as a word of its own, so a message
+        # that merely contains the letters is not an outage.
+        result = self.run_plan(FAIL_COMMAND='get --raw=/version',
+                               FAIL_MESSAGE='error: the endpoint beof.example.com:6443 is not allowed')
+        plan = json.loads(result.stdout)
+        self.assertEqual(plan['outcome'], 'blocked')
+        self.assertNotEqual(plan['error_code'], 'api_unavailable')
+
     def test_every_failure_reports_a_code(self):
         cases = (
             ({'FAIL_COMMAND': 'config view', 'FAIL_MESSAGE': 'error: invalid configuration'}, 'invalid_config', 'blocked'),

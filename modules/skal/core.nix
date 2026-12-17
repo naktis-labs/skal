@@ -569,11 +569,12 @@
             Restart = "on-failure";
             RestartSec = 30;
             RestartMode = "direct";
-            # A permanent failure is not repeated: the unit fails and the
-            # dependent kubelet does not start.
+            # A permanent failure is not repeated: the enrollment reports it
+            # with a plain failure status, the unit fails and the dependent
+            # kubelet does not start.
             RestartPreventExitStatus = [ "1" ];
-            # The activation is bounded, so an enrollment that never resolves
-            # ends in a failure instead of an endless wait.
+            # A single activation is bounded, so one attempt cannot run
+            # forever. The unit repeats the attempt while the outage lasts.
             TimeoutStartSec = 1800;
           };
           script = ''

@@ -179,6 +179,13 @@ in
             "journalctl -u skal-bootstrap.service --no-pager | grep -F 'the control plane is unavailable; retrying'",
             timeout=timedelta(seconds=180),
         )
+        # The retry budget of the enrollment runs out and the unit is repeated
+        # by systemd itself. Two exhausted budgets are only possible if the
+        # unit was activated again.
+        worker.wait_until_succeeds(
+            "test $(journalctl -u skal-bootstrap.service --no-pager | grep -c 'the control plane stayed unavailable after') -ge 2",
+            timeout=timedelta(seconds=300),
+        )
         # The kubelet does not start while the enrollment is unresolved, and a
         # transient failure decides nothing, so no evidence is recorded.
         worker.fail("systemctl is-active kubelet.service | grep -qx active")

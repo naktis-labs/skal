@@ -4,8 +4,9 @@
 # unavailable.
 #
 # The enrollment reports a transient condition with EX_TEMPFAIL (75); every
-# other exit status is permanent and is reported unchanged, so a trust
-# failure, a rejected credential and an inconsistent state still fail closed.
+# other exit status is permanent and is reported as a plain failure, so a
+# trust failure, a rejected credential and an inconsistent state still fail
+# closed and the unit repeats only a transient condition.
 #
 # The retry covers only the window before a decision is recorded: a transient
 # preflight writes no state, and a completed enrollment that cannot be
@@ -36,7 +37,14 @@ while :; do
   status=0
   "$@" || status=$?
   if [ "$status" -ne 75 ]; then
-    exit "$status"
+    if [ "$status" -ne 0 ]; then
+      # Every other failure is permanent. An unexpected status is reported as
+      # a plain failure, so the unit repeats the enrollment only while the
+      # control plane is transiently unavailable.
+      echo "skal-worker-enroll-retry: the enrollment failed with status $status" >&2
+      exit 1
+    fi
+    exit 0
   fi
   if [ "$attempt" -ge "$attempts" ]; then
     echo "skal-worker-enroll-retry: the control plane stayed unavailable after $attempt attempts" >&2

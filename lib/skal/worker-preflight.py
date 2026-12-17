@@ -68,7 +68,6 @@ TRANSPORT_MARKERS = (
     'request canceled',
     'request timeout',
     'timed out',
-    'eof',
     'server gave http response to https client',
     'error trying to reach service',
 )
@@ -94,8 +93,15 @@ SERVER_ERRORS = (
 TRUST_MARKERS = (
     'x509',
     'certificate signed by unknown authority',
+    'unknown certificate authority',
+    'certificate verify failed',
     'certificate has expired',
-    'certificate is not valid for',
+    'certificate is not valid',
+    'certificate is valid for',
+    'bad certificate',
+    'certificate chain',
+    'certificate required',
+    'remote error: tls',
     'tls: failed to verify certificate',
 )
 
@@ -125,7 +131,11 @@ def version(value):
 def transport_failure(text):
     """Report whether a kubectl failure is a transport failure."""
     lowered = text.lower()
-    return any(marker in lowered for marker in TRANSPORT_MARKERS)
+    if any(marker in lowered for marker in TRANSPORT_MARKERS):
+        return True
+    # The connection ended before an answer arrived. The marker is matched as
+    # a word of its own, so an unrelated word cannot be mistaken for it.
+    return bool(re.search(r'(?:^|\s)eof(?:\s|$)', lowered))
 
 
 def server_error(text):
