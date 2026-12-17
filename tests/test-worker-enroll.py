@@ -143,6 +143,26 @@ class EnrollFlow(WorkerEnroll):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('required helper is missing', result.stderr)
 
+    def test_the_plan_is_made_under_the_node_lock(self):
+        probe = self.root / 'lock-probe'
+        write(self.preflight, '''#!/usr/bin/env python3
+import fcntl, json, os, sys
+state = 'held'
+fd = os.open(os.environ['LOCK_PATH'], os.O_RDWR)
+try:
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    fcntl.flock(fd, fcntl.LOCK_UN)
+    state = 'free'
+except OSError:
+    pass
+open(os.environ['LOCK_PROBE'], 'w').write(state)
+print(json.dumps({'outcome': 'ready', 'node': 'worker', 'target_endpoint': 'https://control:6443',
+                  'ca_sha256': 'a' * 64, 'version': '1.36.4', 'fingerprint': 'b' * 64}))
+''', 0o700)
+        result = self.enroll(LOCK_PATH=str(self.lock), LOCK_PROBE=str(probe))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(probe.read_text(), 'held')
+
     def test_intent_is_recorded_before_local_state(self):
         write(self.bootstrap, '''#!/usr/bin/env bash
 set -euo pipefail
@@ -280,6 +300,16 @@ class ReadyFlow(WorkerEnroll):
         result = self.ready()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue((self.state / 'status' / 'established').exists())
+
+    def test_missing_established_credentials_require_recovery(self):
+        self.lifecycle_tool('complete', payload={'node_uid': 'uid-1', 'node': 'worker'})
+        (self.state / 'kubelet.conf').unlink()
+        result = self.ready()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('explicit recovery', result.stderr)
+        record = self.record()
+        self.assertEqual(record['phase'], 'recovery_required')
+        self.assertEqual(record['failure_reason'], 'credentials_missing')
 
 
 if __name__ == '__main__':

@@ -353,6 +353,28 @@ class LifecycleTests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertEqual(error['outcome'], 'invalid_input')
 
+    def test_a_held_coordination_lock_is_accepted(self):
+        lock_path = self.directory.parent / '.skal-bootstrap.lock'
+        with lock_path.open('w') as lock:
+            lock_path.chmod(0o600)
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            result = subprocess.run([sys.executable, str(SCRIPT), str(self.directory), 'start',
+                                     '--coordination-lock', str(lock_path),
+                                     '--coordination-lock-held'],
+                                    input=json.dumps(IDENTITY), capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(json.loads(result.stdout)['phase'], 'running')
+
+    def test_a_claimed_held_lock_that_is_free_is_refused(self):
+        lock_path = self.directory.parent / '.skal-bootstrap.lock'
+        result = subprocess.run([sys.executable, str(SCRIPT), str(self.directory), 'start',
+                                 '--coordination-lock', str(lock_path),
+                                 '--coordination-lock-held'],
+                                input=json.dumps(IDENTITY), capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(json.loads(result.stdout)['outcome'], 'invalid_input')
+        self.assertFalse((self.directory / 'operation.json').exists())
+
 
 if __name__ == '__main__':
     unittest.main()

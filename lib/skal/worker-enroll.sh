@@ -43,6 +43,12 @@ if [ -e "$state/status/established" ]; then
   exit 0
 fi
 
+# ADR-0020: the plan is an observation at a point in time. The node lock is
+# held across the plan and the intent, so a concurrent enrollment cannot
+# interleave between them and the recorded intent matches the plan.
+exec 9>"$lock"
+flock -x 9
+
 # The read-only plan must succeed before any persistent state is created.
 plan=$(python3 "$preflight" --kubeconfig "$credential" --ca "$ca" --node "$node" \
   --version "$version" --kubectl "$kubectl" --state "$state" --identity "$identity" \
@@ -63,10 +69,16 @@ previous_phase=$(printf '%s' "$previous" | jq -r '.phase // empty')
 # failed operation is retried with the same identity; its evidence is
 # archived, not overwritten.
 record=$(printf '%s' "$plan" | jq -c '{node, target_endpoint, ca_sha256, version, fingerprint}' |
-  python3 "$lifecycle_tool" "$lifecycle" start --coordination-lock "$lock") ||
+  python3 "$lifecycle_tool" "$lifecycle" start --coordination-lock "$lock" \
+  --coordination-lock-held) ||
   fail "could not record enrollment intent: $(printf '%s' "$record" | jq -r '.error // "unknown error"')"
 phase=$(printf '%s' "$record" | jq -r '.phase // empty')
 [ -n "$phase" ] || fail "the enrollment intent was not recorded"
+
+# The plan and the intent are recorded; the local state is prepared under its
+# own lock so that the two critical sections cannot overlap.
+flock -u 9
+exec 9>&-
 
 if [ "$phase" = completed ]; then
   # The enrollment was confirmed earlier; only the marker was missing.

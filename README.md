@@ -232,7 +232,9 @@ Enrollment runs in three stages, and each stage is observable.
    reports the reason, for example `bootstrap CA does not match provisioned
    CA` or `bootstrap token lacks required CSR authorization`. Checks that
    cannot be performed, such as whether the node name is already taken, are
-   reported as unknown rather than as success.
+   reported as unknown rather than as success. The plan is made while the
+   node lock is held, so a concurrent enrollment cannot interleave between
+   the plan and the recorded intent.
 2. **Intent, then registration.** The preflight must pass before the worker
    creates its local state. The enrollment intent is then recorded before the
    kubelet contacts the cluster. The record is a versioned JSON document at
@@ -258,7 +260,7 @@ The record distinguishes five outcomes and never collapses one into another.
 | `running` | The intent is recorded and the side effects are in progress. | Wait, and read the journal of `skal-bootstrap.service` and `skal-worker-ready.service`. |
 | `completed` | The worker read its own Node object back from the API server and it matched. | None. |
 | `failed` | The attempt failed. | Fix the cause, then re-run `systemctl restart skal-bootstrap.service` with the same identity. The failure evidence is archived under `previous_operations`, never overwritten. |
-| `recovery_required` | The state is inconsistent, or the registered node identity changed. | Explicit recovery only. A new enrollment with a different identity is refused; restore the expected state or decommission the node deliberately. |
+| `recovery_required` | The state is inconsistent, the registered node identity changed or the established credentials are missing. | Explicit recovery only. A new enrollment with a different identity is refused; restore the expected state or decommission the node deliberately. |
 
 A retry with the same identity is allowed after `failed` and is refused after
 `recovery_required`. The same node-local lock that serializes bootstrap also

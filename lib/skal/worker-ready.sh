@@ -30,6 +30,11 @@ case "$phase" in
     # The enrollment was confirmed earlier. The registered identity is still
     # compared with the recorded one: a replaced node is a recovery case, not
     # a reason to tear the established worker down.
+    if [ ! -s "$state/kubelet.conf" ] || [ ! -s "$kubelet/pki/kubelet-client-current.pem" ]; then
+      printf '%s' '{"reason": "credentials_missing"}' |
+        python3 "$lifecycle_tool" "$lifecycle" recovery --coordination-lock "$lock" >/dev/null || true
+      fail "the established worker credentials are missing; explicit recovery required"
+    fi
     recorded_uid=$(printf '%s' "$record" | jq -r '.evidence.node_uid // empty')
     if [ -n "$recorded_uid" ]; then
       observed=$(python3 "$observe" --kubectl "$kubectl" --kubeconfig "$state/kubelet.conf" \

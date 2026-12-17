@@ -294,7 +294,7 @@ def advance(record, command, data):
     return record
 
 
-def run(directory_path, command, coordination_lock):
+def run(directory_path, command, coordination_lock, coordination_held=False):
     if command == 'start':
         data = payload(FIELDS)
         identity(data)
@@ -332,7 +332,17 @@ def run(directory_path, command, coordination_lock):
         state_lock = (info.st_dev, info.st_ino)
         if coordination_lock and command != 'status':
             coordination = open_coordination_lock(coordination_lock, state_lock)
-            fcntl.flock(coordination, fcntl.LOCK_EX)
+            if coordination_held:
+                # The caller holds the node lock for this critical section.
+                # The claim is verified: the lock must be unavailable here.
+                try:
+                    fcntl.flock(coordination, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError:
+                    pass
+                else:
+                    reject('The coordination lock is not held by the caller')
+            else:
+                fcntl.flock(coordination, fcntl.LOCK_EX)
         fcntl.flock(lock, fcntl.LOCK_SH if command == 'status' else fcntl.LOCK_EX)
         record = load(directory)
         if command == 'status':
@@ -358,9 +368,11 @@ def main():
     parser.add_argument('directory')
     parser.add_argument('command', choices=('start', 'status', 'pending', 'complete', 'fail', 'recovery'))
     parser.add_argument('--coordination-lock')
+    parser.add_argument('--coordination-lock-held', action='store_true',
+                        help='the calling process already holds the coordination lock')
     args = parser.parse_args()
     try:
-        result = run(args.directory, args.command, args.coordination_lock)
+        result = run(args.directory, args.command, args.coordination_lock, args.coordination_lock_held)
     except LifecycleError as error:
         print(json.dumps({'outcome': error.outcome, 'error': error.message}))
         return 2
