@@ -221,10 +221,16 @@ in
         record = json.loads(worker.succeed("cat /var/lib/skal/worker-lifecycle/operation.json"))
         assert record["kind"] == "worker-enrollment"
         assert record["outcome"] == "completed"
+        assert record["phase"] == "completed"
         assert record["identity"]["node"] == "worker"
         assert record["evidence"]["node_uid"] == node_uid
         assert record["evidence"]["node"] == "worker"
         assert "token" not in json.dumps(record)
+        # The record is inspectable without the API server.
+        status = json.loads(worker.succeed("skal-worker-lifecycle /var/lib/skal/worker-lifecycle status"))
+        assert status["phase"] == "completed"
+        assert status["evidence"]["node_uid"] == node_uid
+        assert "token" not in json.dumps(status)
 
     with subtest("Worker identity survives service restart and reboot"):
         worker.wait_until_succeeds("test -e /var/lib/kubernetes/status/established", timeout=timedelta(seconds=90))
@@ -233,6 +239,10 @@ in
         worker.succeed("systemctl restart skal-bootstrap.service kubelet.service")
         worker.wait_for_unit("kubelet.service")
         worker.succeed("sha256sum -c /var/lib/skal/client-sha256")
+        # The restart does not re-enroll the worker and keeps the record.
+        record = json.loads(worker.succeed("cat /var/lib/skal/worker-lifecycle/operation.json"))
+        assert record["phase"] == "completed"
+        assert record["evidence"]["node_uid"] == node_uid
         control.succeed(f"{k} wait --for=condition=Ready node/worker --timeout=180s")
         boot_id = worker.succeed("cat /proc/sys/kernel/random/boot_id")
         worker.succeed("busctl call org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager Reboot b false")

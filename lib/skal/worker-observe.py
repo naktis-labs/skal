@@ -1,13 +1,43 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MPL-2.0
-"""Read the authenticated worker's own Node without exposing credentials."""
+"""Read the authenticated worker's own Node without exposing credentials.
+
+The result is either the observed node UID or a stable, non-secret error code.
+The code tells the caller whether the registration is still pending or the
+worker state requires explicit recovery.
+"""
+
 import argparse
 import base64
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
+from pathlib import Path
+
+# Stable error codes. They carry no credentials and no command output.
+NODE_NOT_FOUND = 'node_not_found'
+NODE_UID_CHANGED = 'node_uid_changed'
+UNAUTHORIZED = 'unauthorized'
+FORBIDDEN = 'forbidden'
+UNAVAILABLE = 'unavailable'
+INCONSISTENT = 'inconsistent'
+
+
+class Observation(Exception):
+    def __init__(self, code):
+        self.code = code
+
+
+def classify(stderr):
+    text = stderr.lower()
+    if 'unauthorized' in text or 'must be logged in' in text or 'provide credentials' in text:
+        return UNAUTHORIZED
+    if 'forbidden' in text:
+        return FORBIDDEN
+    if 'notfound' in text or 'not found' in text:
+        return NODE_NOT_FOUND
+    return UNAVAILABLE
 
 
 def main():
@@ -18,8 +48,14 @@ def main():
     try:
         def kubectl(*command):
             return subprocess.run([args.kubectl, '--kubeconfig', args.kubeconfig, '--request-timeout=10s', *command],
-                                  capture_output=True, text=True, timeout=20, check=True).stdout
-        conf = json.loads(kubectl('config', 'view', '--raw', '--minify', '-o', 'json'))
+                                  capture_output=True, text=True, timeout=20)
+
+        def output(result):
+            if result.returncode != 0:
+                raise Observation(classify(result.stderr))
+            return result.stdout
+
+        conf = json.loads(output(kubectl('config', 'view', '--raw', '--minify', '-o', 'json')))
         if len(conf['clusters']) != 1 or len(conf['users']) != 1:
             raise ValueError('unexpected worker kubeconfig')
         cluster, user = conf['clusters'][0]['cluster'], conf['users'][0]['user']
@@ -43,20 +79,24 @@ def main():
                     not str(user['client-key']).startswith('/') or
                     os.path.dirname(str(user['client-key'])) != os.path.dirname(args.certificate)):
                 raise ValueError('worker kubeconfig does not use expected client certificate')
-        user_info = json.loads(kubectl('auth', 'whoami', '-o', 'json'))['status']['userInfo']
+        user_info = json.loads(output(kubectl('auth', 'whoami', '-o', 'json')))['status']['userInfo']
         if user_info['username'] != 'system:node:' + args.node or 'system:nodes' not in user_info['groups']:
             raise ValueError('unexpected authenticated worker identity')
-        metadata = json.loads(kubectl('get', 'node', args.node, '-o', 'json'))['metadata']
+        metadata = json.loads(output(kubectl('get', 'node', args.node, '-o', 'json')))['metadata']
         uid = metadata['uid']
         if metadata['name'] != args.node or not isinstance(uid, str) or not uid or metadata.get('deletionTimestamp'):
             raise ValueError('worker node is missing or deleting')
         if args.expected_uid and args.expected_uid != uid:
-            raise ValueError('worker node UID changed; recovery required')
+            raise Observation(NODE_UID_CHANGED)
         print(json.dumps({'node_uid': uid}))
         return 0
-    except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError):
-        print(json.dumps({'error': 'worker observation unavailable or inconsistent'}))
+    except Observation as error:
+        print(json.dumps({'error': error.code}))
         return 1
+    except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError):
+        print(json.dumps({'error': INCONSISTENT}))
+        return 1
+
 
 if __name__ == '__main__':
     sys.exit(main())

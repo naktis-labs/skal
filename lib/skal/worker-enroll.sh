@@ -1,24 +1,45 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MPL-2.0
-# Worker enrollment: verify the desired enrollment, record intent, then let the
-# kubelet perform the cluster-side registration.
+# Worker enrollment: verify the desired enrollment, record the intent, then let
+# the kubelet perform the cluster-side registration.
 set -euo pipefail
 umask 077
 
 state=$1 kubelet=$2 etcd=$3 identity=$4 credential=$5 lifecycle=$6
 ca=$7 node=$8 version=$9 kubectl=${10}
 
-preflight=${SKAL_WORKER_PREFLIGHT:-/usr/libexec/skal/worker-preflight.py}
-lifecycle_tool=${SKAL_WORKER_LIFECYCLE:-/usr/libexec/skal/worker-lifecycle.py}
-bootstrap=${SKAL_WORKER_BOOTSTRAP:-/usr/libexec/skal/worker-bootstrap.sh}
-lock=$(dirname "$state")/.skal-bootstrap.lock
+preflight=${SKAL_WORKER_PREFLIGHT:-}
+lifecycle_tool=${SKAL_WORKER_LIFECYCLE:-}
+bootstrap=${SKAL_WORKER_BOOTSTRAP:-}
+observe=${SKAL_WORKER_OBSERVE:-}
 
 fail() { echo "skal-worker-enroll: $*" >&2; exit 1; }
 
-# An established worker is not enrolling again: its credentials were verified
-# by an earlier successful registration.
+for helper in "$preflight" "$lifecycle_tool" "$bootstrap"; do
+  [ -n "$helper" ] && [ -f "$helper" ] || fail "a required helper is missing: ${helper:-unset}"
+done
+
+lock=$(dirname "$state")/.skal-bootstrap.lock
+
+# An established worker is not enrolling again. Its credentials are still
+# validated, and ADR-0019 requires an established node without lifecycle
+# metadata to enter recovery rather than silently continue.
 if [ -e "$state/status/established" ]; then
   bash "$bootstrap" "$state" "$kubelet" "$etcd" "$identity" "$credential"
+  record=$(python3 "$lifecycle_tool" "$lifecycle" status) ||
+    fail "the enrollment record of an established worker could not be read"
+  phase=$(printf '%s' "$record" | jq -r '.phase // empty')
+  [ -n "$phase" ] || fail "an established worker has no enrollment record; explicit recovery required"
+  case "$phase" in
+    recovery_required)
+      reason=$(printf '%s' "$record" | jq -r '.failure_reason // "unknown"')
+      fail "an established worker requires explicit recovery (reason: $reason)"
+      ;;
+    failed)
+      reason=$(printf '%s' "$record" | jq -r '.failure_reason // "unknown"')
+      fail "the enrollment failed previously (reason: $reason); re-run the bootstrap service to retry"
+      ;;
+  esac
   exit 0
 fi
 
@@ -26,16 +47,58 @@ fi
 plan=$(python3 "$preflight" --kubeconfig "$credential" --ca "$ca" --node "$node" \
   --version "$version" --kubectl "$kubectl" --state "$state" --identity "$identity" \
   --kubelet-state "$kubelet" --etcd-state "$etcd") || {
-  reason=$(printf '%s' "$plan" | jq -r '.error // "preflight failed"')
+  reason=$(printf '%s' "$plan" | jq -r '.error // "preflight failed"' 2>/dev/null || true)
+  [ -n "$reason" ] || reason="preflight failed"
   fail "$reason"
 }
 outcome=$(printf '%s' "$plan" | jq -r '.outcome')
 [ "$outcome" = ready ] || fail "preflight did not report a ready plan"
 
-# Local state preparation is the first persistent side effect.
-bash "$bootstrap" "$state" "$kubelet" "$etcd" "$identity" "$credential"
+# The state of the previous attempt decides whether this is a first attempt,
+# a retry or an already completed enrollment.
+previous=$(python3 "$lifecycle_tool" "$lifecycle" status) || previous='{}'
+previous_phase=$(printf '%s' "$previous" | jq -r '.phase // empty')
 
-# Record the intent before the kubelet contacts the cluster.
+# ADR-0018: record the intent before the first persistent side effect. A
+# failed operation is retried with the same identity; its evidence is
+# archived, not overwritten.
 record=$(printf '%s' "$plan" | jq -c '{node, target_endpoint, ca_sha256, version, fingerprint}' |
   python3 "$lifecycle_tool" "$lifecycle" start --coordination-lock "$lock") ||
   fail "could not record enrollment intent: $(printf '%s' "$record" | jq -r '.error // "unknown error"')"
+phase=$(printf '%s' "$record" | jq -r '.phase // empty')
+[ -n "$phase" ] || fail "the enrollment intent was not recorded"
+
+if [ "$phase" = completed ]; then
+  # The enrollment was confirmed earlier; only the marker was missing.
+  mkdir -p "$state/status"
+  touch "$state/status/established"
+  exit 0
+fi
+
+# A retry must tolerate a crash between the cluster-side registration and the
+# local record update: the authoritative state decides, not the local files.
+if [ "$previous_phase" = failed ] && [ -n "$observe" ] && [ -f "$observe" ] &&
+   [ -s "$state/kubelet.conf" ] && [ -s "$kubelet/pki/kubelet-client-current.pem" ]; then
+  endpoint=$(printf '%s' "$previous" | jq -r '.identity.target_endpoint // empty')
+  if [ -n "$endpoint" ] && observed=$(python3 "$observe" --kubectl "$kubectl" \
+      --kubeconfig "$state/kubelet.conf" --ca "$ca" \
+      --certificate "$kubelet/pki/kubelet-client-current.pem" \
+      --endpoint "$endpoint" --node "$node" --expected-uid ""); then
+    node_uid=$(printf '%s' "$observed" | jq -r '.node_uid // empty')
+    if [ -n "$node_uid" ]; then
+      jq -n --arg node_uid "$node_uid" --arg node "$node" '{node_uid: $node_uid, node: $node}' |
+        python3 "$lifecycle_tool" "$lifecycle" complete --coordination-lock "$lock" >/dev/null ||
+        fail "could not record the completed enrollment"
+      mkdir -p "$state/status"
+      touch "$state/status/established"
+      exit 0
+    fi
+  fi
+fi
+
+# Local state preparation is the first persistent side effect.
+if ! bash "$bootstrap" "$state" "$kubelet" "$etcd" "$identity" "$credential"; then
+  printf '%s' '{"reason": "bootstrap_failed"}' |
+    python3 "$lifecycle_tool" "$lifecycle" fail --coordination-lock "$lock" >/dev/null || true
+  fail "local enrollment state could not be prepared"
+fi

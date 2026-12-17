@@ -18,6 +18,12 @@
       # bootstrap state directory, whose mere existence is meaningful to the
       # initialization guard in worker-bootstrap.sh.
       workerLifecycleDir = "/var/lib/skal/worker-lifecycle";
+      # ADR-0018: the operation record must be inspectable without the API
+      # server. The status command is a thin wrapper around the lifecycle tool
+      # so that operators do not need to know a store path.
+      workerLifecycleTool = pkgs.writeShellScriptBin "skal-worker-lifecycle" ''
+        exec ${pkgs.python3}/bin/python3 ${../../lib/skal/worker-lifecycle.py} "$@"
+      '';
       pkiDir = "${stateDir}/pki";
       runtimeEndpoint = "unix:///run/containerd/containerd.sock";
       snapshotterSocket = "/run/nix-snapshotter/nix-snapshotter.sock";
@@ -401,13 +407,16 @@
           "d ${workerLifecycleDir} 0700 root root -"
         ];
 
+        # ADR-0018: the operation record must be inspectable without the API
+        # server. The status command is a thin wrapper around the lifecycle
+        # tool so that operators do not need to know a store path.
         environment.systemPackages = [
           k8s.kubectl
           k8s.kubeadm
           cfg.etcd.package
           pkgs.cri-tools
           pkgs.crun
-        ];
+        ] ++ lib.optionals worker [ workerLifecycleTool ];
         # Retain the archives themselves and their entire realizable closures.
         # No registry is required to start these components.
         system.extraDependencies = lib.optionals (!worker) staticPods.images ++ [ pauseImage ];
@@ -529,6 +538,13 @@
               echo "Skal requires cgroups v2" >&2
               exit 1
             fi
+            ${lib.optionalString worker ''
+              SKAL_WORKER_PREFLIGHT=${../../lib/skal/worker-preflight.py}
+              SKAL_WORKER_LIFECYCLE=${../../lib/skal/worker-lifecycle.py}
+              SKAL_WORKER_OBSERVE=${../../lib/skal/worker-observe.py}
+              SKAL_WORKER_BOOTSTRAP=${../../lib/skal/worker-bootstrap.sh}
+              export SKAL_WORKER_PREFLIGHT SKAL_WORKER_LIFECYCLE SKAL_WORKER_OBSERVE SKAL_WORKER_BOOTSTRAP
+            ''}
             ${if worker then "" else "exec"} ${pkgs.bash}/bin/bash ${if worker then ../../lib/skal/worker-enroll.sh else ../../lib/skal/bootstrap.sh} ${lib.escapeShellArgs (if worker then [
               stateDir
               "/var/lib/kubelet"

@@ -250,12 +250,30 @@ Enrollment runs in three stages, and each stage is observable.
    UID already recorded, the enrollment stops as a recovery error instead of
    adopting the new object.
 
-The record distinguishes `running`, `completed` and `failed` outcomes. A
-failed operation is retried by re-running the service with the same identity;
-the failure evidence is archived rather than overwritten. A changed identity
-is refused as a recovery case. The same node-local lock that serializes
-bootstrap also serializes lifecycle transitions, so a lifecycle transition
-cannot interleave with bootstrap state initialization.
+The record distinguishes five outcomes and never collapses one into another.
+
+| Phase | Meaning | Operator action |
+| --- | --- | --- |
+| `pending` | The registration waits for a prerequisite outside this node, for example an unapproved certificate signing request. | Approve the CSR. The service retries on its own. |
+| `running` | The intent is recorded and the side effects are in progress. | Wait, and read the journal of `skal-bootstrap.service` and `skal-worker-ready.service`. |
+| `completed` | The worker read its own Node object back from the API server and it matched. | None. |
+| `failed` | The attempt failed. | Fix the cause, then re-run `systemctl restart skal-bootstrap.service` with the same identity. The failure evidence is archived under `previous_operations`, never overwritten. |
+| `recovery_required` | The state is inconsistent, or the registered node identity changed. | Explicit recovery only. A new enrollment with a different identity is refused; restore the expected state or decommission the node deliberately. |
+
+A retry with the same identity is allowed after `failed` and is refused after
+`recovery_required`. The same node-local lock that serializes bootstrap also
+serializes lifecycle transitions, so a lifecycle transition cannot interleave
+with bootstrap state initialization. A retry also tolerates a crash between the
+cluster-side registration and the local record update: the worker asks the API
+server for its own Node object before it enrolls again.
+
+Inspect the record without the API server:
+
+```
+skal-worker-lifecycle /var/lib/skal/worker-lifecycle status
+cat /var/lib/skal/worker-lifecycle/operation.json
+journalctl -u skal-bootstrap.service -u skal-worker-ready.service
+```
 
 Create a short-lived authentication token on the control plane using
 `kubeadm token create --kubeconfig /var/lib/kubernetes/admin.conf --ttl 30m --usages authentication`.

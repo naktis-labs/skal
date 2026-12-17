@@ -26,6 +26,8 @@ revision `0bc54e0` (plus local documentation changes). A caller that makes
 | Topology | One control plane, optionally joined workers; experimental |
 | Network | IPv4; no CNI, DNS or kube-proxy installed by Skal. VM fixtures supply their own bridge CNI. |
 | Upgrades and skew | No supported component upgrades, rollback transitions or node skew are established; version changes are rejected for recorded identity. |
+| Lifecycle metadata | Operation record schema `1` under `/var/lib/skal/worker-lifecycle`, with the phases `pending`, `running`, `completed`, `failed` and `recovery_required`. The schema is internal and unpublished; a record with an unknown schema version blocks every mutation and reports `recovery_required`. |
+| Worker enrollment | **Experimental.** The read-only preflight, the durable operation record and the authenticated observation are covered by the offline check. The multi-node VM fixture that exercises the full join is not a receipt for this revision. |
 | Out of scope | HA, external etcd, control-plane join, Kine, IPv6/dual-stack, migration and alternate runtime classes are unsupported by this prototype. |
 
 ## Evidence and limits

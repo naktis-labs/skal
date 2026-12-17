@@ -277,6 +277,82 @@ class LifecycleTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(error['outcome'], 'recovery_required')
 
+    def test_pending_is_distinct_from_running_and_idempotent(self):
+        self.start()
+        result, record = self.run_cli('pending', {'reason': 'registration_pending'})
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(record['phase'], 'pending')
+        self.assertEqual(record['outcome'], 'pending')
+        self.assertEqual(record['pending_reason'], 'registration_pending')
+        again = self.run_cli('pending', {'reason': 'registration_pending'})
+        self.assertEqual(again[0].returncode, 0)
+        self.assertEqual(again[1], record)
+
+    def test_pending_keeps_the_history_bounded(self):
+        self.start()
+        for _ in range(40):
+            result, record = self.run_cli('pending', {'reason': 'registration_pending'})
+            self.assertEqual(result.returncode, 0)
+        self.assertLessEqual(len(record['history']), 16)
+
+    def test_pending_operation_can_be_completed(self):
+        self.start()
+        self.run_cli('pending', {'reason': 'registration_pending'})
+        result, record = self.run_cli('complete', {'node_uid': 'uid', 'node': IDENTITY['node']})
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(record['phase'], 'completed')
+        self.assertNotIn('pending_reason', record)
+
+    def test_recovery_escalates_from_a_completed_operation(self):
+        self.start()
+        self.run_cli('complete', {'node_uid': 'uid', 'node': IDENTITY['node']})
+        result, record = self.run_cli('recovery', {'reason': 'node_uid_changed'})
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(record['phase'], 'recovery_required')
+        self.assertEqual(record['failure_reason'], 'node_uid_changed')
+        self.assertEqual(record['evidence']['node_uid'], 'uid')
+
+    def test_recovery_is_idempotent_and_not_downgradable(self):
+        self.start()
+        self.run_cli('recovery', {'reason': 'node_uid_changed'})
+        again = self.run_cli('recovery', {'reason': 'node_uid_changed'})
+        self.assertEqual(again[0].returncode, 0)
+        self.assertEqual(again[1]['phase'], 'recovery_required')
+        other = self.run_cli('recovery', {'reason': 'other_reason'})
+        self.assertNotEqual(other[0].returncode, 0)
+        self.assertEqual(other[1]['outcome'], 'recovery_required')
+
+    def test_start_after_recovery_requires_explicit_recovery(self):
+        self.start()
+        self.run_cli('recovery', {'reason': 'node_uid_changed'})
+        result, error = self.run_cli('start', IDENTITY)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(error['outcome'], 'recovery_required')
+
+    def test_fail_cannot_replace_a_completed_operation(self):
+        self.start()
+        self.run_cli('complete', {'node_uid': 'uid', 'node': IDENTITY['node']})
+        result, error = self.run_cli('fail', {'reason': 'verification_failed'})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(error['outcome'], 'recovery_required')
+
+    def test_archived_operations_are_bounded(self):
+        self.start()
+        for _ in range(10):
+            self.run_cli('fail', {'reason': 'bootstrap_failed'})
+            result, record = self.run_cli('start', IDENTITY)
+            self.assertEqual(result.returncode, 0)
+        self.assertLessEqual(len(record['previous_operations']), 4)
+        for entry in record['previous_operations']:
+            self.assertNotIn('previous_operations', entry)
+
+    def test_reason_must_be_a_nonsecret_code(self):
+        self.start()
+        for reason in ('', 'Not A Code', 'token=secret', 'A' * 100):
+            result, error = self.run_cli('fail', {'reason': reason})
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(error['outcome'], 'invalid_input')
+
 
 if __name__ == '__main__':
     unittest.main()

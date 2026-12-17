@@ -18,7 +18,9 @@ class ObserveTests(unittest.TestCase):
 case "$*" in
  *"config view"*) printf '%s' "$CONFIG";;
  *"auth whoami"*) printf '%s' "$WHOAMI";;
- *"get node"*) printf '%s' "$NODE";;
+ *"get node"*)
+   if [ -n "$NODE_ERROR" ]; then printf '%s' "$NODE_ERROR" >&2; exit 1; fi
+   printf '%s' "$NODE";;
  *) exit 1;;
 esac
 ''')
@@ -37,8 +39,9 @@ esac
         self.whoami = {'status': {'userInfo': {'username': 'system:node:worker', 'groups': ['system:nodes']}}}
         self.node = {'metadata': {'name': 'worker', 'uid': 'uid-1'}}
 
-    def observe(self, expected_uid=''):
-        env = dict(os.environ, CONFIG=json.dumps(self.conf), WHOAMI=json.dumps(self.whoami), NODE=json.dumps(self.node))
+    def observe(self, expected_uid='', node_error=''):
+        env = dict(os.environ, CONFIG=json.dumps(self.conf), WHOAMI=json.dumps(self.whoami),
+                   NODE=json.dumps(self.node), NODE_ERROR=node_error)
         return subprocess.run(['python3', str(SCRIPT), '--kubectl', str(self.kubectl), '--kubeconfig', str(self.config), '--ca', str(self.ca), '--certificate', str(self.cert), '--endpoint', 'https://control:6443', '--node', 'worker', '--expected-uid', expected_uid], capture_output=True, text=True, env=env)
 
     def test_authenticated_node(self):
@@ -75,6 +78,37 @@ esac
     def test_endpoint_override_rejected(self):
         self.conf['clusters'][0]['cluster']['proxy-url'] = 'http://example'
         self.assertNotEqual(self.observe().returncode, 0)
+
+    def test_missing_node_reports_not_found(self):
+        result = self.observe(node_error='Error from server (NotFound): nodes "worker" not found')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(json.loads(result.stdout)['error'], 'node_not_found')
+
+    def test_unreachable_api_reports_unavailable(self):
+        result = self.observe(node_error='Unable to connect to the server: dial tcp: i/o timeout')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(json.loads(result.stdout)['error'], 'unavailable')
+
+    def test_rejected_credential_reports_unauthorized(self):
+        result = self.observe(node_error='error: You must be logged in to the server (Unauthorized)')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(json.loads(result.stdout)['error'], 'unauthorized')
+
+    def test_forbidden_credential_reports_forbidden(self):
+        result = self.observe(node_error='nodes "worker" is forbidden: User "system:node:worker" cannot get resource "nodes"')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(json.loads(result.stdout)['error'], 'forbidden')
+
+    def test_replaced_uid_reports_a_recovery_code(self):
+        result = self.observe('old-uid')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(json.loads(result.stdout)['error'], 'node_uid_changed')
+
+    def test_error_output_carries_no_credential(self):
+        result = self.observe(node_error='error: You must be logged in to the server (Unauthorized)')
+        self.assertNotIn('certificate', result.stdout)
+        self.assertNotIn('key', result.stdout)
+
 
 if __name__ == '__main__':
     unittest.main()

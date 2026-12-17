@@ -20,7 +20,8 @@
       SKAL_WORKER_LIFECYCLE=${../../lib/skal/worker-lifecycle.py} python3 ${../../tests/test-worker-lifecycle.py}
       SKAL_WORKER_OBSERVE=${../../lib/skal/worker-observe.py} python3 ${../../tests/test-worker-observe.py}
       SKAL_WORKER_ENROLL=${../../lib/skal/worker-enroll.sh} \
-      SKAL_WORKER_READY=${../../lib/skal/worker-ready.sh} python3 ${../../tests/test-worker-enroll.py}
+      SKAL_WORKER_READY=${../../lib/skal/worker-ready.sh} \
+      SKAL_WORKER_LIFECYCLE=${../../lib/skal/worker-lifecycle.py} python3 ${../../tests/test-worker-enroll.py}
       touch "$out"
     '';
   };
