@@ -11,8 +11,33 @@
       inherit (lib) mkIf mkOption mkEnableOption types;
       cfg = config.services.skal;
       k8s = cfg.kubernetes.packageSet;
+      worker = cfg.role == "worker";
       stateDir = "/var/lib/kubernetes";
       etcdDir = "/var/lib/etcd";
+      # ADR-0018/ADR-0019: Skal-owned lifecycle metadata lives outside the
+      # bootstrap state directory, whose mere existence is meaningful to the
+      # initialization guard in worker-bootstrap.sh.
+      workerLifecycleDir = "/var/lib/skal/worker-lifecycle";
+      # ADR-0018: the operation record must be inspectable without the API
+      # server. The status command is a thin wrapper around the lifecycle tool
+      # so that operators do not need to know a store path.
+      workerLifecycleTool = pkgs.writeShellScriptBin "skal-worker-lifecycle" ''
+        exec ${pkgs.python3}/bin/python3 ${../../lib/skal/worker-lifecycle.py} "$@"
+      '';
+      # ADR-0020: the same read-only validation must be runnable on its own
+      # when maintenance is planned, not only during activation.
+      workerPreflightTool = pkgs.writeShellScriptBin "skal-worker-preflight" ''
+        exec ${pkgs.python3}/bin/python3 ${../../lib/skal/worker-preflight.py} \
+          --kubeconfig ${lib.escapeShellArg cfg.bootstrap.kubeconfigFile} \
+          --ca ${lib.escapeShellArg cfg.bootstrap.clientCAFile} \
+          --node ${lib.escapeShellArg cfg.nodeName} \
+          --version ${lib.escapeShellArg kubernetesVersion} \
+          --kubectl ${lib.escapeShellArg "${k8s.kubectl}/bin/kubectl"} \
+          --state ${stateDir} \
+          --identity ${workerIdentity} \
+          --kubelet-state /var/lib/kubelet \
+          --etcd-state ${etcdDir} "$@"
+      '';
       pkiDir = "${stateDir}/pki";
       runtimeEndpoint = "unix:///run/containerd/containerd.sock";
       snapshotterSocket = "/run/nix-snapshotter/nix-snapshotter.sock";
@@ -26,6 +51,13 @@
         inherit (cfg) nodeName nodeAddress podCIDR serviceCIDR clusterDomain;
         kubernetesVersion = kubernetesVersion;
         etcdVersion = lib.getVersion cfg.etcd.package;
+      });
+
+      workerIdentity = pkgs.writeText "skal-worker-identity.json" (builtins.toJSON {
+        schema = 1;
+        inherit (cfg) nodeName nodeAddress clusterDomain;
+        inherit kubernetesVersion;
+        bootstrapKubeconfig = cfg.bootstrap.kubeconfigFile;
       });
 
       initConfig = pkgs.writeText "skal-kubeadm-init.json" (builtins.toJSON {
@@ -100,7 +132,7 @@
             apiVersion = "kubelet.config.k8s.io/v1beta1";
             kind = "KubeletConfiguration";
             address = cfg.nodeAddress;
-            staticPodPath = toString staticPods.directory;
+            staticPodPath = if worker then "" else toString staticPods.directory;
             containerRuntimeEndpoint = runtimeEndpoint;
             imageServiceEndpoint = imageEndpoint;
             cgroupDriver = "systemd";
@@ -109,13 +141,13 @@
             authentication = {
               anonymous.enabled = false;
               webhook.enabled = true;
-              x509.clientCAFile = "${pkiDir}/ca.crt";
+              x509.clientCAFile = if worker then cfg.bootstrap.clientCAFile else "${pkiDir}/ca.crt";
             };
             authorization.mode = "Webhook";
-            tlsCertFile = "${pkiDir}/kubelet-serving.crt";
-            tlsPrivateKeyFile = "${pkiDir}/kubelet-serving.key";
+            tlsCertFile = if worker then "" else "${pkiDir}/kubelet-serving.crt";
+            tlsPrivateKeyFile = if worker then "" else "${pkiDir}/kubelet-serving.key";
             rotateCertificates = true;
-            serverTLSBootstrap = false;
+            serverTLSBootstrap = worker;
             readOnlyPort = 0;
             registerNode = true;
             # The upstream shutdown manager is enabled by default, but needs
@@ -158,7 +190,7 @@
                 ];
               }
             )
-            [
+            ([
               {
                 name = "kubeadm:cluster-admins";
                 subject = "kubeadm:cluster-admins";
@@ -177,19 +209,46 @@
                 kind = "User";
                 role = "system:kubelet-api-admin";
               }
-            ];
+            ]);
+      });
+      workerBootstrapRBAC = pkgs.writeText "skal-worker-bootstrap-rbac.json" (builtins.toJSON {
+        apiVersion = "rbac.authorization.k8s.io/v1";
+        kind = "ClusterRoleBinding";
+        metadata.name = "skal:worker-bootstrap-requests";
+        roleRef = { apiGroup = "rbac.authorization.k8s.io"; kind = "ClusterRole"; name = "system:node-bootstrapper"; };
+        subjects = [{ apiGroup = "rbac.authorization.k8s.io"; kind = "Group"; name = "system:bootstrappers"; }];
       });
     in
     {
       options.services.skal = {
         enable = mkEnableOption "the experimental single-node Skal Kubernetes distribution";
 
+        role = mkOption {
+          type = types.enum [ "control-plane" "worker" ];
+          default = "control-plane";
+          description = "Node role; worker joins an existing cluster.";
+        };
+        bootstrap.kubeconfigFile = mkOption {
+          type = types.str;
+          default = "/var/lib/skal/bootstrap.conf";
+          description = "Root-owned mode 0600 runtime bootstrap kubeconfig; never a Nix store path.";
+        };
+        bootstrap.clientCAFile = mkOption {
+          type = types.str;
+          default = "/var/lib/skal/ca.crt";
+          description = "Runtime provisioned cluster CA certificate for kubelet authentication.";
+        };
+        bootstrap.allowWorkerJoin = mkOption {
+          type = types.bool;
+          default = false;
+          description = "Enable bootstrap token authentication and CSR creation for worker enrollment.";
+        };
         bootstrap.mode = mkOption {
-          type = types.nullOr (types.enum [ "initialize" ]);
+          type = types.nullOr (types.enum [ "initialize" "join" ]);
           default = null;
           description = ''
-            Explicit bootstrap intent. The initial prototype only initializes a
-            new local cluster; subsequent starts validate its existing identity.
+            Explicit intent: initialize a control plane or join an existing
+            cluster as a worker. Subsequent starts validate local identity.
           '';
         };
 
@@ -303,8 +362,12 @@
             message = "Skal requires a functioning Nix store and daemon for nix-snapshotter.";
           }
           {
-            assertion = cfg.bootstrap.mode == "initialize";
-            message = "Skal needs explicit services.skal.bootstrap.mode = \"initialize\"; join/adopt are not implemented.";
+            assertion = (worker && cfg.bootstrap.mode == "join") || (!worker && cfg.bootstrap.mode == "initialize");
+            message = "Skal requires worker/join or control-plane/initialize.";
+          }
+          {
+            assertion = !worker || (lib.hasPrefix "/var/" cfg.bootstrap.kubeconfigFile && lib.hasPrefix "/var/" cfg.bootstrap.clientCAFile);
+            message = "Worker bootstrap credentials and CA must be provisioned under /var, outside the Nix store.";
           }
           {
             assertion = !(lib.hasPrefix "127." cfg.nodeAddress) && cfg.nodeAddress != "0.0.0.0";
@@ -326,6 +389,14 @@
           {
             assertion = config.virtualisation.containerd.configFile == null;
             message = "Skal needs containerd.settings; an overriding containerd.configFile is unsupported.";
+          }
+          {
+            # ADR-0020: the enrollment validation must be runnable on its
+            # own, outside activation, so the plan can be made before
+            # maintenance.
+            assertion = !worker || builtins.any (p: (p.name or "") == "skal-worker-preflight")
+              config.environment.systemPackages;
+            message = "A worker must provide the read-only enrollment preflight as an operator command.";
           }
         ];
 
@@ -351,18 +422,26 @@
         systemd.tmpfiles.rules = [
           "d /etc/cni/net.d - - - -"
           "d /etc/containerd/certs.d - - - -"
+        ] ++ lib.optionals worker [
+          # The lifecycle record directory is created by systemd so that its
+          # ownership and mode are explicit and independent of the operator's
+          # /var/lib/skal provisioning.
+          "d ${workerLifecycleDir} 0700 root root -"
         ];
 
+        # ADR-0018: the operation record must be inspectable without the API
+        # server. The status command is a thin wrapper around the lifecycle
+        # tool so that operators do not need to know a store path.
         environment.systemPackages = [
           k8s.kubectl
           k8s.kubeadm
           cfg.etcd.package
           pkgs.cri-tools
           pkgs.crun
-        ];
+        ] ++ lib.optionals worker [ workerLifecycleTool workerPreflightTool ];
         # Retain the archives themselves and their entire realizable closures.
         # No registry is required to start these components.
-        system.extraDependencies = staticPods.images ++ [ pauseImage ];
+        system.extraDependencies = lib.optionals (!worker) staticPods.images ++ [ pauseImage ];
 
         virtualisation.containerd = {
           enable = true;
@@ -460,11 +539,14 @@
           wants = [ "network-online.target" ];
           path = [
             k8s.kubeadm
+            k8s.kubectl
+            pkgs.bash
             pkgs.coreutils
             pkgs.diffutils
             pkgs.findutils
             pkgs.jq
             pkgs.openssl
+            pkgs.python3
             pkgs.util-linux
           ];
           serviceConfig = {
@@ -473,18 +555,37 @@
             UMask = "0077";
           };
           script = ''
+            set -o pipefail
             if [ ! -e /sys/fs/cgroup/cgroup.controllers ]; then
               echo "Skal requires cgroups v2" >&2
               exit 1
             fi
-            exec ${pkgs.bash}/bin/bash ${../../lib/skal/bootstrap.sh} ${lib.escapeShellArgs [
+            ${lib.optionalString worker ''
+              SKAL_WORKER_PREFLIGHT=${../../lib/skal/worker-preflight.py}
+              SKAL_WORKER_LIFECYCLE=${../../lib/skal/worker-lifecycle.py}
+              SKAL_WORKER_OBSERVE=${../../lib/skal/worker-observe.py}
+              SKAL_WORKER_BOOTSTRAP=${../../lib/skal/worker-bootstrap.sh}
+              export SKAL_WORKER_PREFLIGHT SKAL_WORKER_LIFECYCLE SKAL_WORKER_OBSERVE SKAL_WORKER_BOOTSTRAP
+            ''}
+            ${if worker then "" else "exec"} ${pkgs.bash}/bin/bash ${if worker then ../../lib/skal/worker-enroll.sh else ../../lib/skal/bootstrap.sh} ${lib.escapeShellArgs (if worker then [
+              stateDir
+              "/var/lib/kubelet"
+              etcdDir
+              (toString workerIdentity)
+              cfg.bootstrap.kubeconfigFile
+              workerLifecycleDir
+              cfg.bootstrap.clientCAFile
+              cfg.nodeName
+              kubernetesVersion
+              "${k8s.kubectl}/bin/kubectl"
+            ] else [
               stateDir
               etcdDir
               (toString identity)
               (toString initConfig)
               (toString clusterConfig)
               "/var/lib/kubelet"
-            ]}
+            ])}
           '';
         };
 
@@ -515,14 +616,14 @@
             conntrack-tools
           ];
           serviceConfig = {
-            ExecStart = lib.escapeShellArgs [
+            ExecStart = lib.escapeShellArgs ([
               "${k8s.kubelet}/bin/kubelet"
               "--config=${kubeletConfig}"
               "--kubeconfig=${stateDir}/kubelet.conf"
               "--hostname-override=${cfg.nodeName}"
               "--node-ip=${cfg.nodeAddress}"
               "--root-dir=/var/lib/kubelet"
-            ];
+            ] ++ lib.optionals worker [ "--bootstrap-kubeconfig=${cfg.bootstrap.kubeconfigFile}" "--cert-dir=/var/lib/kubelet/pki" ]);
             Delegate = true;
             KillMode = "process";
             Restart = "always";
@@ -534,7 +635,40 @@
           unitConfig.StartLimitIntervalSec = 0;
         };
 
-        systemd.services.skal-ready = {
+        systemd.services.skal-worker-ready = mkIf worker {
+          wantedBy = [ "kubelet.service" ];
+          requires = [ "kubelet.service" ];
+          after = [ "kubelet.service" ];
+          partOf = [ "kubelet.service" ];
+          path = [
+            k8s.kubectl
+            pkgs.bash
+            pkgs.coreutils
+            pkgs.jq
+            pkgs.python3
+          ];
+          serviceConfig = { Type = "oneshot"; Restart = "on-failure"; RestartSec = 30; TimeoutStartSec = 720; };
+          unitConfig.StartLimitIntervalSec = 0;
+          script = ''
+            while [ ! -s ${stateDir}/kubelet.conf ] || [ ! -s /var/lib/kubelet/pki/kubelet-client-current.pem ]; do sleep 2; done
+            SKAL_WORKER_PREFLIGHT=${../../lib/skal/worker-preflight.py}
+            SKAL_WORKER_LIFECYCLE=${../../lib/skal/worker-lifecycle.py}
+            SKAL_WORKER_OBSERVE=${../../lib/skal/worker-observe.py}
+            SKAL_WORKER_BOOTSTRAP=${../../lib/skal/worker-bootstrap.sh}
+            export SKAL_WORKER_PREFLIGHT SKAL_WORKER_LIFECYCLE SKAL_WORKER_OBSERVE SKAL_WORKER_BOOTSTRAP
+            exec ${pkgs.bash}/bin/bash ${../../lib/skal/worker-ready.sh} ${lib.escapeShellArgs [
+              stateDir
+              "/var/lib/kubelet"
+              workerLifecycleDir
+              cfg.bootstrap.clientCAFile
+              cfg.nodeName
+              "${k8s.kubectl}/bin/kubectl"
+              ""
+            ]}
+          '';
+        };
+
+        systemd.services.skal-ready = mkIf (!worker) {
           description = "Wait for Skal's API and finish initial cluster enrollment";
           wantedBy = [ "multi-user.target" ];
           requires = [ "kubelet.service" ];
@@ -556,6 +690,7 @@
               etcdDir
               cfg.nodeName
               (toString bootstrapRBAC)
+              (if cfg.bootstrap.allowWorkerJoin then toString workerBootstrapRBAC else "")
             ]}
           '';
         };

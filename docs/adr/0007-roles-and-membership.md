@@ -14,3 +14,11 @@ Automatic role enrollment is permitted with explicit join intent and credentials
 External datastores are not managed by the etcd enrollment logic. Kine membership is governed by its underlying backend rather than this mechanism.
 
 **Consequences:** HA bootstrap and recovery must be retry-safe, fail closed when identity is ambiguous, and protect quorum. Initial-member metadata that cannot be generated at evaluation time is persisted or derived from the existing cluster under an explicit bootstrap workflow.
+
+
+## Initial implementation boundary
+
+The first worker increment exposes a combined single-node control-plane role
+and a worker-only role. These are currently mutually exclusive implementation
+choices, not the eventual composable role model above. Worker joins do not
+modify etcd membership; control-plane joins and HA remain future work.

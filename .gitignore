@@ -7,3 +7,9 @@ result-*
 
 # Ignore NixOS interactive test driver history
 **/.nixos-test-history
+
+# Ignore the local progress dashboard history
+/.progress-history/
+
+# Ignore Python bytecode caches
+__pycache__/

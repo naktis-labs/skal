@@ -25,3 +25,15 @@ The following phase decisions are initial implementation guidance:
 Audit phase interfaces per supported kubeadm version. The above is a source-level design, not an execution-tested contract.
 
 References: [kubeadm certificate handling](https://kubernetes.io/docs/tasks/administer-cluster/kubeadm/kubeadm-certs/), [kubeadm cert implementation](https://github.com/kubernetes/kubernetes/blob/master/cmd/kubeadm/app/cmd/certs.go), [kubeadm etcd removal](https://github.com/kubernetes/kubernetes/blob/master/cmd/kubeadm/app/cmd/phases/reset/removeetcdmember.go).
+
+## Worker increment
+
+A worker explicitly selects `role = "worker"` and `bootstrap.mode = "join"`.
+The operator provisions a short-lived bootstrap-token kubeconfig and the trusted
+cluster CA under `/var`; kubelet requests its own client certificate and rotates
+it using Kubernetes TLS bootstrap. Initial client and serving certificate
+requests require independent administrative verification and approval. Tokens
+are not node identities: possession authorizes CSR submission, not approval.
+Skal never runs `kubeadm join` or `reset`, and does not automatically adopt or
+replace a node's state. A persistent local identity and established marker
+separate a retryable partial enrollment from loss of established credentials.

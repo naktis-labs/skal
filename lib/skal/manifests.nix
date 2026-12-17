@@ -165,6 +165,7 @@ let
       "--bind-address=${cfg.nodeAddress}"
       "--secure-port=6443"
       "--allow-privileged=true"
+      "--enable-bootstrap-token-auth=${if cfg.bootstrap.allowWorkerJoin then "true" else "false"}"
       "--authorization-mode=Node,RBAC"
       "--enable-admission-plugins=NodeRestriction"
       "--client-ca-file=${pkiDir}/ca.crt"
