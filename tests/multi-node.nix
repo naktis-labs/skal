@@ -133,6 +133,11 @@ in
         )
         worker.succeed("rm -rf /tmp/shared/skal-credentials")
         worker.succeed("test $(stat -c %a /var/lib/skal/bootstrap.conf) = 600")
+        # ADR-0020: the read-only validation is also runnable on its own,
+        # outside activation, and reports a machine-readable plan.
+        worker.succeed("command -v skal-worker-preflight")
+        plan = json.loads(worker.succeed("skal-worker-preflight || true"))
+        assert plan["outcome"] in ("ready", "blocked"), plan
 
     with subtest("Untrusted CA and invalid token cannot join"):
         worker.succeed("cp /var/lib/skal/bootstrap.conf /var/lib/skal/bad-ca.conf; openssl req -x509 -newkey rsa:2048 -nodes -subj /CN=wrong-ca -keyout /var/lib/skal/wrong.key -out /var/lib/skal/wrong.crt -days 1 >/dev/null 2>&1")

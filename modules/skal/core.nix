@@ -24,6 +24,20 @@
       workerLifecycleTool = pkgs.writeShellScriptBin "skal-worker-lifecycle" ''
         exec ${pkgs.python3}/bin/python3 ${../../lib/skal/worker-lifecycle.py} "$@"
       '';
+      # ADR-0020: the same read-only validation must be runnable on its own
+      # when maintenance is planned, not only during activation.
+      workerPreflightTool = pkgs.writeShellScriptBin "skal-worker-preflight" ''
+        exec ${pkgs.python3}/bin/python3 ${../../lib/skal/worker-preflight.py} \
+          --kubeconfig ${lib.escapeShellArg cfg.bootstrap.kubeconfigFile} \
+          --ca ${lib.escapeShellArg cfg.bootstrap.clientCAFile} \
+          --node ${lib.escapeShellArg cfg.nodeName} \
+          --version ${lib.escapeShellArg kubernetesVersion} \
+          --kubectl ${lib.escapeShellArg "${k8s.kubectl}/bin/kubectl"} \
+          --state ${stateDir} \
+          --identity ${workerIdentity} \
+          --kubelet-state /var/lib/kubelet \
+          --etcd-state ${etcdDir} "$@"
+      '';
       pkiDir = "${stateDir}/pki";
       runtimeEndpoint = "unix:///run/containerd/containerd.sock";
       snapshotterSocket = "/run/nix-snapshotter/nix-snapshotter.sock";
@@ -376,6 +390,14 @@
             assertion = config.virtualisation.containerd.configFile == null;
             message = "Skal needs containerd.settings; an overriding containerd.configFile is unsupported.";
           }
+          {
+            # ADR-0020: the enrollment validation must be runnable on its
+            # own, outside activation, so the plan can be made before
+            # maintenance.
+            assertion = !worker || builtins.any (p: (p.name or "") == "skal-worker-preflight")
+              config.environment.systemPackages;
+            message = "A worker must provide the read-only enrollment preflight as an operator command.";
+          }
         ];
 
         # Configure the host declaratively rather than relying on kubelet's
@@ -416,7 +438,7 @@
           cfg.etcd.package
           pkgs.cri-tools
           pkgs.crun
-        ] ++ lib.optionals worker [ workerLifecycleTool ];
+        ] ++ lib.optionals worker [ workerLifecycleTool workerPreflightTool ];
         # Retain the archives themselves and their entire realizable closures.
         # No registry is required to start these components.
         system.extraDependencies = lib.optionals (!worker) staticPods.images ++ [ pauseImage ];

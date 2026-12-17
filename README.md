@@ -286,7 +286,8 @@ Enrollment runs in three stages, and each stage is observable.
    cannot be performed, such as whether the node name is already taken, are
    reported as unknown rather than as success. The plan is made while the
    node lock is held, so a concurrent enrollment cannot interleave between
-   the plan and the recorded intent.
+   the plan and the recorded intent. The same validation runs on demand as
+   `skal-worker-preflight`, outside activation, for maintenance planning.
 2. **Intent, then registration.** The preflight must pass before the worker
    creates its local state. The enrollment intent is then recorded before the
    kubelet contacts the cluster. The record is a versioned JSON document at
@@ -338,6 +339,13 @@ Inspect the record without the API server:
 skal-worker-lifecycle /var/lib/skal/worker-lifecycle status
 cat /var/lib/skal/worker-lifecycle/operation.json
 journalctl -u skal-bootstrap.service -u skal-worker-ready.service
+```
+
+Run the same read-only validation outside activation, for example before a
+maintenance window. It changes nothing on disk and prints the plan as JSON:
+
+```
+skal-worker-preflight
 ```
 
 Create a short-lived authentication token on the control plane using
