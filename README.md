@@ -289,10 +289,10 @@ Enrollment runs in three stages, and each stage is observable.
    the plan and the recorded intent. The same validation runs on demand as
    `skal-worker-preflight`, outside activation, for maintenance planning.
    The plan reports one of three outcomes: `ready`, `blocked` or `retryable`.
-   A `retryable` outcome means the control plane could not be reached: the
-   endpoint, the trust material and the token were not at fault, and the
-   enrollment may be repeated without operator action. Every other outcome
-   blocks the enrollment and fails closed.
+   A `retryable` outcome means the control plane could not be reached or
+   could not answer: the endpoint, the trust material and the token were not
+   at fault, and the enrollment may be repeated without operator action. Every
+   other outcome blocks the enrollment and fails closed.
 2. **Intent, then registration.** The preflight must pass before the worker
    creates its local state. The enrollment intent is then recorded before the
    kubelet contacts the cluster. The record is a versioned JSON document at

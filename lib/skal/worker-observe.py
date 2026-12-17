@@ -81,6 +81,12 @@ TRANSPORT_MARKERS = (
     'request timeout',
     'timed out',
     'server gave http response to https client',
+    # The API server closed the connection while the request was in flight,
+    # for example while it restarts.
+    'goaway',
+    'not closed cleanly',
+    'broken pipe',
+    'server closed the connection',
 )
 
 
@@ -103,7 +109,7 @@ def transport_failure(text):
         return True
     # The connection ended before an answer arrived. The marker is matched as
     # a word of its own, so an unrelated word cannot be mistaken for it.
-    return bool(re.search(r'(?:^|\s)eof(?:\s|$)', text))
+    return bool(re.search(r'(?<![0-9A-Za-z])eof(?![0-9A-Za-z])', text))
 
 
 def classify(stderr):

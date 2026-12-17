@@ -247,6 +247,18 @@ class EnrollFlow(WorkerEnroll):
         self.assertEqual(record['operation_id'], started['operation_id'])
         self.assertNotIn('previous_operations', record)
 
+    def test_a_transient_failure_leaves_a_running_record_untouched(self):
+        # An unfinished operation stays exactly as it is. A transient outage
+        # decides nothing and changes no evidence.
+        started = self.start_record()
+        result = self.enroll(PREFLIGHT_OUTCOME='retryable',
+                             PREFLIGHT_ERROR='the API server could not be reached')
+        self.assertEqual(result.returncode, 75)
+        record = self.record()
+        self.assertEqual(record['phase'], 'running')
+        self.assertEqual(record['operation_id'], started['operation_id'])
+        self.assertNotIn('previous_operations', record)
+
     def test_an_unreadable_preflight_plan_fails_closed(self):
         write(self.preflight, '#!/usr/bin/env python3\nimport sys\nsys.exit(2)\n', 0o700)
         result = self.enroll()

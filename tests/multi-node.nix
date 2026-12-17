@@ -166,10 +166,10 @@ in
         # The endpoint and the trust material do not change: only the API
         # server is unreachable while the enrollment runs. The rule rejects
         # the connection on the worker, so the API server itself stays intact.
-        worker.succeed("iptables -A OUTPUT -p tcp --dport 6443 --reject-with tcp-reset")
+        worker.succeed("iptables -A OUTPUT -p tcp --dport 6443 -j REJECT")
         worker.succeed(
             "kubectl --kubeconfig=/var/lib/skal/bootstrap.conf get nodes --request-timeout=5s 2>&1 "
-            "| grep -E 'connection refused|no route to host'"
+            "| grep -E 'refused|no route to host|network is unreachable|connection reset'"
         )
         worker.succeed("systemctl reset-failed skal-bootstrap.service kubelet.service || true")
         worker.succeed("systemctl start --no-block kubelet.service")
@@ -191,9 +191,11 @@ in
         worker.fail("systemctl is-active kubelet.service | grep -qx active")
         worker.fail("test -e /var/lib/skal/worker-lifecycle/operation.json")
         # The control plane returns and the enrollment continues on its own.
-        worker.succeed("iptables -D OUTPUT -p tcp --dport 6443 --reject-with tcp-reset")
+        worker.succeed("iptables -D OUTPUT -p tcp --dport 6443 -j REJECT")
         worker.wait_for_unit("kubelet.service", timeout=timedelta(seconds=300))
-        # The repeated enrollment keeps one operation and its evidence.
+        # The repeated enrollment still records one operation. The outage
+        # left no evidence behind, so this is the first operation and it
+        # archives nothing.
         record = json.loads(worker.succeed("cat /var/lib/skal/worker-lifecycle/operation.json"))
         assert not record.get("previous_operations"), record
 

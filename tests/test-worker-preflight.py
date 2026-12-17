@@ -279,6 +279,22 @@ esac
         self.assertEqual(plan['outcome'], 'blocked')
         self.assertNotEqual(plan['error_code'], 'api_unavailable')
 
+    def test_a_closed_connection_is_retryable(self):
+        # The API server closed the connection while the request was in
+        # flight, for example while it restarts. That is transient.
+        result = self.run_plan(FAIL_COMMAND='get --raw=/version',
+                               FAIL_MESSAGE='error: Get "https://cluster:6443/api?timeout=10s": http2: server sent GOAWAY and closed the connection')
+        plan = json.loads(result.stdout)
+        self.assertEqual(plan['outcome'], 'retryable')
+        self.assertEqual(plan['error_code'], 'api_unavailable')
+
+    def test_a_broken_connection_is_retryable(self):
+        result = self.run_plan(FAIL_COMMAND='get --raw=/version',
+                               FAIL_MESSAGE='error: write tcp 10.0.0.1:44321->10.0.0.2:6443: write: broken pipe')
+        plan = json.loads(result.stdout)
+        self.assertEqual(plan['outcome'], 'retryable')
+        self.assertEqual(plan['error_code'], 'api_unavailable')
+
     def test_every_failure_reports_a_code(self):
         cases = (
             ({'FAIL_COMMAND': 'config view', 'FAIL_MESSAGE': 'error: invalid configuration'}, 'invalid_config', 'blocked'),

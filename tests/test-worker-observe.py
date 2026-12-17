@@ -131,6 +131,18 @@ esac
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(json.loads(result.stdout)['error'], 'inconsistent')
 
+    def test_a_closed_connection_reports_unavailable(self):
+        # The API server closed the connection while the request was in
+        # flight, for example while it restarts. That is transient.
+        result = self.observe(node_error='error: Get "https://control:6443/api?timeout=10s": http2: server sent GOAWAY and closed the connection')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(json.loads(result.stdout)['error'], 'unavailable')
+
+    def test_a_broken_connection_reports_unavailable(self):
+        result = self.observe(node_error='error: write tcp 10.0.0.1:44321->10.0.0.2:6443: write: broken pipe')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(json.loads(result.stdout)['error'], 'unavailable')
+
     def test_rejected_credential_reports_unauthorized(self):
         result = self.observe(node_error='error: You must be logged in to the server (Unauthorized)')
         self.assertNotEqual(result.returncode, 0)
