@@ -342,7 +342,9 @@ journalctl -u skal-bootstrap.service -u skal-worker-ready.service
 ```
 
 Run the same read-only validation outside activation, for example before a
-maintenance window. It changes nothing on disk and prints the plan as JSON:
+maintenance window. It changes nothing on disk and prints the plan as JSON.
+On an established worker the plan is not applicable, and the command reports
+that instead of a plan:
 
 ```
 skal-worker-preflight
