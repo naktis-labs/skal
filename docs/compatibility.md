@@ -14,8 +14,8 @@ is proposed; this matrix records available evidence, not a release guarantee.
 The following is an **experimental**, configured baseline, not a claim that a VM
 run passed. Versions were evaluated from the inputs in `flake.lock` on
 `x86_64-linux`, with the Kubernetes overlay and default packages, at Skal
-revision `0bc54e0` (plus local documentation changes). A caller that makes
-`nixpkgs` follow another input or overrides packages has a different baseline.
+revision `6260700`. A caller that makes `nixpkgs` follow another input or
+overrides packages has a different baseline.
 
 | Dimension | Baseline / status |
 | --- | --- |
@@ -43,3 +43,9 @@ tested here**. Record a successful CI run or equivalent receipt, exact revision,
 input pins and component versions before promoting a combination. No
 conformance, production-readiness or zero-downtime claim is made. Upstream
 support lifecycles have not been assessed for this baseline.
+
+The offline check `nix build path:.#checks.x86_64-linux.bootstrap-state` covers
+the bootstrap, worker bootstrap, trust, preflight, lifecycle, observation and
+enrollment suites. It is a unit-level receipt for the node-local helpers only;
+it exercises no cluster, no API server and no kubelet, so it is not evidence
+for the VM integration.
