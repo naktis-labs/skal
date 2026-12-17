@@ -205,6 +205,49 @@ class LifecycleTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(error['outcome'], 'recovery_required')
 
+    def test_identity_change_after_failure_archives_the_failure_evidence(self):
+        self.start()
+        failed = self.run_cli('fail', {'reason': 'bootstrap_failed'})
+        self.assertEqual(failed[0].returncode, 0)
+        result, error = self.run_cli('start', dict(IDENTITY, version='v2'))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(error['outcome'], 'recovery_required')
+        # The record names the recovery requirement the operator has to act on.
+        record = self.run_cli('status')[1]
+        self.assertEqual(record['phase'], 'recovery_required')
+        self.assertEqual(record['outcome'], 'recovery_required')
+        self.assertEqual(record['failure_reason'], 'identity_changed')
+        # The evidence of the failed attempt is archived, never overwritten.
+        archived = record.get('previous_operations', [])
+        self.assertEqual(len(archived), 1)
+        self.assertEqual(archived[0]['phase'], 'failed')
+        self.assertEqual(archived[0]['outcome'], 'failed')
+        self.assertEqual(archived[0]['failure_reason'], 'bootstrap_failed')
+        self.assertEqual(archived[0]['operation_id'], failed[1]['operation_id'])
+        self.assertEqual(archived[0]['identity'], IDENTITY)
+        self.assertNotIn('previous_operations', archived[0])
+
+    def test_the_archived_failure_evidence_survives_a_resumed_attempt(self):
+        self.start()
+        self.run_cli('fail', {'reason': 'bootstrap_failed'})
+        self.run_cli('start', dict(IDENTITY, version='v2'))
+        # The operator restores the recorded identity: the attempt continues.
+        result, record = self.run_cli('start', IDENTITY)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(record['phase'], 'running')
+        reasons = [entry.get('failure_reason') for entry in record.get('previous_operations', [])]
+        self.assertIn('bootstrap_failed', reasons)
+        self.assertLessEqual(len(record['previous_operations']), 4)
+
+    def test_the_escalation_archive_stays_bounded(self):
+        self.start()
+        for _ in range(6):
+            self.run_cli('fail', {'reason': 'bootstrap_failed'})
+            self.run_cli('start', dict(IDENTITY, version='v2'))
+            self.run_cli('start', IDENTITY)
+        record = self.run_cli('status')[1]
+        self.assertLessEqual(len(record['previous_operations']), 4)
+
     def test_complete_uses_recorded_identity(self):
         self.start()
         result, record = self.run_cli('complete', {'node_uid': 'uid-1', 'node': 'worker-1'})

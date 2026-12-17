@@ -10,3 +10,6 @@ result-*
 
 # Ignore the local progress dashboard history
 /.progress-history/
+
+# Ignore Python bytecode caches
+__pycache__/

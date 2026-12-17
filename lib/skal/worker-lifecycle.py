@@ -218,6 +218,12 @@ def archive(record):
     return {key: value for key, value in record.items() if key != 'previous_operations'}
 
 
+def keep_archived(record, entry):
+    """Add an archived attempt to the bounded archive of the record."""
+    previous = (record.get('previous_operations') or []) + [entry]
+    return previous[-ARCHIVE_LIMIT:]
+
+
 def escalate(record, reason):
     """Record that the operation cannot continue without explicit recovery."""
     if record['phase'] == RECOVERY:
@@ -248,13 +254,19 @@ def start(record, data):
             # The operation was escalated because a different identity was
             # offered. The recorded identity is restored, so the operator
             # reconciled the state unambiguously and the attempt continues.
-            previous = (record.get('previous_operations') or []) + [archive(record)]
-            previous = previous[-ARCHIVE_LIMIT:]
-        elif record['phase'] == FAILED and record['identity'] == data:
-            # A failed operation is retryable with the same identity. The
-            # failure evidence is archived, never overwritten.
-            previous = (record.get('previous_operations') or []) + [archive(record)]
-            previous = previous[-ARCHIVE_LIMIT:]
+            previous = keep_archived(record, archive(record))
+        elif record['phase'] == FAILED:
+            # A failed operation keeps its evidence: the failed attempt is
+            # archived before the record is retried or escalated, so the
+            # reason of the failure is never overwritten.
+            previous = keep_archived(record, archive(record))
+            if record['identity'] != data:
+                # A different identity cannot continue a failed operation. The
+                # escalation names the recovery requirement, and the failure
+                # evidence stays in the archive.
+                escalate(record, 'identity_changed')
+                record['previous_operations'] = previous
+                return record, 'Existing operation requires recovery'
         else:
             if record['phase'] == RECOVERY:
                 return record, 'The operation requires explicit recovery'

@@ -145,6 +145,54 @@ class EnrollFlow(WorkerEnroll):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('required helper is missing', result.stderr)
 
+    def test_completed_record_does_not_restore_marker_without_observation(self):
+        self.start_record()
+        self.lifecycle_tool('complete', payload={'node_uid': 'uid-1', 'node': 'worker'})
+        write(self.state / 'kubelet.conf', 'credentials')
+        write(self.kubelet / 'pki' / 'kubelet-client-current.pem', 'certificate')
+        result = self.enroll(OBSERVE_ERROR='node_not_found')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((self.state / 'status' / 'established').exists())
+        self.assertEqual(self.record()['failure_reason'], 'node_missing')
+
+    def test_completed_record_rejected_credentials_require_recovery(self):
+        self.start_record()
+        self.lifecycle_tool('complete', payload={'node_uid': 'uid-1', 'node': 'worker'})
+        write(self.state / 'kubelet.conf', 'credentials')
+        write(self.kubelet / 'pki' / 'kubelet-client-current.pem', 'certificate')
+        result = self.enroll(OBSERVE_ERROR='unauthorized')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((self.state / 'status' / 'established').exists())
+        self.assertEqual(self.record()['failure_reason'], 'credentials_invalid')
+
+    def test_completed_record_keeps_evidence_during_api_outage(self):
+        self.start_record()
+        self.lifecycle_tool('complete', payload={'node_uid': 'uid-1', 'node': 'worker'})
+        write(self.state / 'kubelet.conf', 'credentials')
+        write(self.kubelet / 'pki' / 'kubelet-client-current.pem', 'certificate')
+        before = self.record()
+        result = self.enroll(OBSERVE_ERROR='unavailable')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.record(), before)
+        self.assertFalse((self.state / 'status' / 'established').exists())
+        self.assertEqual(self.enroll().returncode, 0)
+        self.assertTrue((self.state / 'status' / 'established').exists())
+
+    def test_completed_record_restores_marker_after_matching_observation(self):
+        self.start_record()
+        self.lifecycle_tool('complete', payload={'node_uid': 'uid-1', 'node': 'worker'})
+        write(self.state / 'kubelet.conf', 'credentials')
+        write(self.kubelet / 'pki' / 'kubelet-client-current.pem', 'certificate')
+        result = self.enroll()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.state / 'status' / 'established').exists())
+
+    def test_missing_observer_blocks_enrollment(self):
+        result = self.enroll(SKAL_WORKER_OBSERVE='/nonexistent/worker-observe.py')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('required helper is missing', result.stderr)
+        self.assertFalse((self.lifecycle / 'operation.json').exists())
+
     def test_the_plan_is_made_under_the_node_lock(self):
         probe = self.root / 'lock-probe'
         write(self.preflight, '''#!/usr/bin/env python3

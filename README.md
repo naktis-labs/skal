@@ -309,8 +309,8 @@ The record distinguishes five outcomes and never collapses one into another.
 
 | Phase | Meaning | Operator action |
 | --- | --- | --- |
-| `pending` | The registration waits for a prerequisite outside this node, for example an unapproved certificate signing request. | Approve the CSR. The service retries on its own. |
-| `running` | The intent is recorded and the side effects are in progress. | Wait, and read the journal of `skal-bootstrap.service` and `skal-worker-ready.service`. |
+| `pending` | The worker has credentials but registration cannot yet be confirmed, for example because the Node object is not yet available. | Check the API and the worker registration; the service retries on its own. |
+| `running` | The intent is recorded and the side effects are in progress; this includes waiting for the initial client certificate. | Inspect and approve the verified client CSR when needed, and read the journal of `skal-bootstrap.service` and `skal-worker-ready.service`. |
 | `completed` | The worker read its own Node object back from the API server and it matched. | None. |
 | `failed` | The attempt failed. | Fix the cause, then re-run `systemctl restart skal-bootstrap.service` with the same identity. The failure evidence is archived under `previous_operations`, never overwritten. |
 | `recovery_required` | The state is inconsistent: the registered node identity changed or disappeared, the established credentials are missing or were rejected, or an enrollment with a different identity was refused. | Explicit recovery only, except for a refused identity change: re-run the enrollment with the recorded identity to continue. Every other recovery reason, including a missing node, a rejected credential and an inconsistent observation, stays refused. Restore the expected state or decommission the node deliberately. |

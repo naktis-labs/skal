@@ -22,7 +22,7 @@ escalate() {
   fail "$2"
 }
 
-for helper in "$preflight" "$lifecycle_tool" "$bootstrap"; do
+for helper in "$preflight" "$lifecycle_tool" "$bootstrap" "$observe"; do
   [ -n "$helper" ] && [ -f "$helper" ] || fail "a required helper is missing: ${helper:-unset}"
 done
 
@@ -98,6 +98,24 @@ if [ "$phase" = completed ]; then
   if [ ! -s "$state/kubelet.conf" ] || [ ! -s "$kubelet/pki/kubelet-client-current.pem" ]; then
     escalate 'credentials_missing' "the established worker credentials are missing; explicit recovery required"
   fi
+  recorded_uid=$(printf '%s' "$record" | jq -r '.evidence.node_uid // empty')
+  endpoint=$(printf '%s' "$record" | jq -r '.identity.target_endpoint // empty')
+  if ! observed=$(python3 "$observe" --kubectl "$kubectl" --kubeconfig "$state/kubelet.conf" \
+      --ca "$ca" --certificate "$kubelet/pki/kubelet-client-current.pem" \
+      --endpoint "$endpoint" --node "$node" --expected-uid "$recorded_uid"); then
+    error=$(printf '%s' "$observed" | jq -r '.error // "inconsistent"' 2>/dev/null || true)
+    case "$error" in
+      unavailable) fail "the completed enrollment could not be confirmed; API unavailable" ;;
+      node_not_found) reason=node_missing ;;
+      node_uid_changed) reason=node_uid_changed ;;
+      unauthorized|forbidden) reason=credentials_invalid ;;
+      *) reason=observation_inconsistent ;;
+    esac
+    escalate "$reason" "the completed enrollment could not be confirmed; explicit recovery required"
+  fi
+  node_uid=$(printf '%s' "$observed" | jq -r '.node_uid // empty' 2>/dev/null || true)
+  [ -n "$recorded_uid" ] && [ "$node_uid" = "$recorded_uid" ] ||
+    escalate 'observation_inconsistent' "the completed enrollment could not be confirmed; explicit recovery required"
   mkdir -p "$state/status"
   touch "$state/status/established"
   exit 0
