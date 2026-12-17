@@ -167,8 +167,11 @@ in
         # server is unreachable while the enrollment runs. The rule rejects
         # the connection on the worker, so the API server itself stays intact.
         worker.succeed("iptables -A OUTPUT -p tcp --dport 6443 -j REJECT")
+        # The client reports the refused connection. The command itself fails,
+        # so it is run in a shell of its own: the pipeline of the test driver
+        # fails as soon as one of its commands does.
         worker.succeed(
-            "kubectl --kubeconfig=/var/lib/skal/bootstrap.conf get nodes --request-timeout=5s 2>&1 "
+            "bash -c 'kubectl --kubeconfig=/var/lib/skal/bootstrap.conf get nodes --request-timeout=5s 2>&1 || true' "
             "| grep -E 'refused|no route to host|network is unreachable|connection reset'"
         )
         worker.succeed("systemctl reset-failed skal-bootstrap.service kubelet.service || true")
