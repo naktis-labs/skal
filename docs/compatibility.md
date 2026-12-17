@@ -14,7 +14,7 @@ is proposed; this matrix records available evidence, not a release guarantee.
 The following is an **experimental**, configured baseline, not a claim that a VM
 run passed. Versions were evaluated from the inputs in `flake.lock` on
 `x86_64-linux`, with the Kubernetes overlay and default packages, at Skal
-revision `371d6b9`. A caller that makes `nixpkgs` follow another input or
+revision `0279baa`. A caller that makes `nixpkgs` follow another input or
 overrides packages has a different baseline.
 
 | Dimension | Baseline / status |
@@ -28,7 +28,7 @@ overrides packages has a different baseline.
 | Network | IPv4; no CNI, DNS or kube-proxy installed by Skal. VM fixtures supply their own bridge CNI. |
 | Upgrades and skew | No supported component upgrades, rollback transitions or node skew are established; version changes are rejected for recorded identity. |
 | Lifecycle metadata | Operation record schema `1` under `/var/lib/skal/worker-lifecycle`, with the phases `pending`, `running`, `completed`, `failed` and `recovery_required`. The schema is internal and unpublished; a record with an unknown schema version blocks every mutation and reports `recovery_required`. |
-| Worker enrollment | **Experimental.** The read-only preflight, the durable operation record and the authenticated observation are covered by the offline check. The multi-node VM fixture that exercises the full join is not a receipt for this revision. |
+| Worker enrollment | **Experimental.** The read-only preflight, the durable operation record and the authenticated observation are covered by the offline check. The preflight is also runnable on its own as `skal-worker-preflight`, and the record through `skal-worker-lifecycle status`. The multi-node VM fixture that exercises the full join is not a receipt for this revision. |
 | Out of scope | HA, external etcd, control-plane join, Kine, IPv6/dual-stack, migration and alternate runtime classes are unsupported by this prototype. |
 
 ## Provenance
