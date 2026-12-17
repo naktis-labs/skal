@@ -14,7 +14,7 @@ is proposed; this matrix records available evidence, not a release guarantee.
 The following is an **experimental**, configured baseline, not a claim that a VM
 run passed. Versions were evaluated from the inputs in `flake.lock` on
 `x86_64-linux`, with the Kubernetes overlay and default packages, at Skal
-revision `6260700`. A caller that makes `nixpkgs` follow another input or
+revision `371d6b9`. A caller that makes `nixpkgs` follow another input or
 overrides packages has a different baseline.
 
 | Dimension | Baseline / status |
