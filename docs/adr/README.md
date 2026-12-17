@@ -21,6 +21,11 @@ These records consolidate the initial Skal architecture discussion. All records 
 - [ADR-0015: Respect host ownership and upstream configuration](0015-host-integration.md)
 - [ADR-0016: Upstream observability and health](0016-observability.md)
 - [ADR-0017: Integration tests and release acceptance](0017-verification-and-mvp.md)
+- [ADR-0018: Durable lifecycle operations and concurrency control](0018-lifecycle-operations.md)
+- [ADR-0019: Persistent state schemas and compatibility](0019-persistent-state-compatibility.md)
+- [ADR-0020: Preflight validation and operation planning](0020-operation-planning.md)
+- [ADR-0021: Release provenance and supply-chain trust](0021-release-provenance.md)
+- [ADR-0022: Supported configurations and compatibility guarantees](0022-supported-configurations.md)
 
 ## Open implementation questions
 
@@ -31,14 +36,16 @@ These records consolidate the initial Skal architecture discussion. All records 
 - Kine packaging, process placement, backend compatibility and watch/restore semantics.
 - Supported Kubernetes, NixOS and hardware matrix; definitive Nix module option schema.
 - The concrete non-destructive k3s migration procedure after version-specific rehearsal.
+- Lifecycle operation record schema, recovery semantics and cluster-wide mutation coordination; state migration compatibility and read-only preflight interfaces.
+- Release provenance format and automation; tested configuration matrix and support policy.
 - The dedicated OS management API, rollout coordinator and security policy (deliberately deferred).
 
 ## Implementation sequence
 
 1. Module skeleton, packages, runtime, Nix images and immutable config.
 2. Single-node etcd and static control plane, automatic bootstrap and worker enrollment.
-3. HA enrollment, external etcd, role separation, secure configuration, and upgrade/recovery tests.
-4. Production migration rehearsal and documentation.
+3. HA enrollment, external etcd, role separation, secure configuration, durable lifecycle/state contracts, and upgrade/recovery tests.
+4. Production migration rehearsal, tested configuration matrix and documentation; incremental release provenance.
 5. Incremental Kine and alternative runtime support; dedicated OS on the validated module.
 
 The proposal intentionally does not commit to release dates, a fixed Skal/Kubernetes version mapping, a proprietary management CLI for the module, or bundled cluster addons.
