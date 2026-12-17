@@ -12,6 +12,13 @@ observe=${SKAL_WORKER_OBSERVE:-}
 
 fail() { echo "skal-worker-ready: $*" >&2; exit 1; }
 
+# Persist that the enrollment needs explicit recovery before stopping.
+escalate() {
+  printf '{"reason": "%s"}' "$1" |
+    python3 "$lifecycle_tool" "$lifecycle" recovery --coordination-lock "$lock" >/dev/null 2>&1 || true
+  fail "$2"
+}
+
 for helper in "$lifecycle_tool" "$observe"; do
   [ -n "$helper" ] && [ -f "$helper" ] || fail "a required helper is missing: ${helper:-unset}"
 done
@@ -28,12 +35,10 @@ phase=$(printf '%s' "$record" | jq -r '.phase // empty')
 case "$phase" in
   completed)
     # The enrollment was confirmed earlier. The registered identity is still
-    # compared with the recorded one: a replaced node is a recovery case, not
-    # a reason to tear the established worker down.
+    # compared with the recorded one: a replaced or missing node is a
+    # recovery case, not a reason to tear the established worker down.
     if [ ! -s "$state/kubelet.conf" ] || [ ! -s "$kubelet/pki/kubelet-client-current.pem" ]; then
-      printf '%s' '{"reason": "credentials_missing"}' |
-        python3 "$lifecycle_tool" "$lifecycle" recovery --coordination-lock "$lock" >/dev/null || true
-      fail "the established worker credentials are missing; explicit recovery required"
+      escalate 'credentials_missing' "the established worker credentials are missing; explicit recovery required"
     fi
     recorded_uid=$(printf '%s' "$record" | jq -r '.evidence.node_uid // empty')
     if [ -n "$recorded_uid" ]; then
@@ -42,11 +47,29 @@ case "$phase" in
         --endpoint "$(printf '%s' "$record" | jq -r '.identity.target_endpoint')" \
         --node "$node" --expected-uid "$recorded_uid" || true)
       error=$(printf '%s' "$observed" | jq -r '.error // empty' 2>/dev/null || true)
-      if [ "$error" = node_uid_changed ]; then
-        printf '%s' '{"reason": "node_uid_changed"}' |
-          python3 "$lifecycle_tool" "$lifecycle" recovery --coordination-lock "$lock" >/dev/null || true
-        fail "the worker node identity changed; explicit recovery required"
-      fi
+      case "$error" in
+        '')
+          # The observation confirmed the registered node.
+          ;;
+        node_uid_changed)
+          escalate 'node_uid_changed' "the worker node identity changed; explicit recovery required"
+          ;;
+        node_not_found)
+          escalate 'node_missing' "the registered worker node is missing; explicit recovery required"
+          ;;
+        unauthorized|forbidden)
+          escalate 'credentials_invalid' "the worker credential was rejected; explicit recovery required"
+          ;;
+        unavailable)
+          # The API server could not be reached. That is transient and does
+          # not change the recorded evidence, so the record is left alone and
+          # the service retries.
+          fail "the worker node registration could not be confirmed: $error"
+          ;;
+        *)
+          escalate 'observation_inconsistent' "the worker node registration could not be confirmed; explicit recovery required"
+          ;;
+      esac
     fi
     mkdir -p "$state/status"
     touch "$state/status/established"

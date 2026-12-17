@@ -15,6 +15,13 @@ observe=${SKAL_WORKER_OBSERVE:-}
 
 fail() { echo "skal-worker-enroll: $*" >&2; exit 1; }
 
+# Persist that the enrollment needs explicit recovery before stopping.
+escalate() {
+  printf '{"reason": "%s"}' "$1" |
+    python3 "$lifecycle_tool" "$lifecycle" recovery --coordination-lock "$lock" >/dev/null 2>&1 || true
+  fail "$2"
+}
+
 for helper in "$preflight" "$lifecycle_tool" "$bootstrap"; do
   [ -n "$helper" ] && [ -f "$helper" ] || fail "a required helper is missing: ${helper:-unset}"
 done
@@ -25,7 +32,12 @@ lock=$(dirname "$state")/.skal-bootstrap.lock
 # validated, and ADR-0019 requires an established node without lifecycle
 # metadata to enter recovery rather than silently continue.
 if [ -e "$state/status/established" ]; then
-  bash "$bootstrap" "$state" "$kubelet" "$etcd" "$identity" "$credential"
+  if [ ! -s "$state/kubelet.conf" ] || [ ! -s "$kubelet/pki/kubelet-client-current.pem" ]; then
+    escalate 'credentials_missing' "the established worker credentials are missing; explicit recovery required"
+  fi
+  if ! bash "$bootstrap" "$state" "$kubelet" "$etcd" "$identity" "$credential"; then
+    escalate 'established_state_invalid' "the established worker state is not valid; explicit recovery required"
+  fi
   record=$(python3 "$lifecycle_tool" "$lifecycle" status) ||
     fail "the enrollment record of an established worker could not be read"
   phase=$(printf '%s' "$record" | jq -r '.phase // empty')
@@ -81,7 +93,11 @@ flock -u 9
 exec 9>&-
 
 if [ "$phase" = completed ]; then
-  # The enrollment was confirmed earlier; only the marker was missing.
+  # The enrollment was confirmed earlier; only the marker was missing. The
+  # established marker implies usable credentials, so they are required.
+  if [ ! -s "$state/kubelet.conf" ] || [ ! -s "$kubelet/pki/kubelet-client-current.pem" ]; then
+    escalate 'credentials_missing' "the established worker credentials are missing; explicit recovery required"
+  fi
   mkdir -p "$state/status"
   touch "$state/status/established"
   exit 0

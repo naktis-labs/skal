@@ -162,6 +162,10 @@ print(json.dumps({'outcome': 'ready', 'node': 'worker', 'target_endpoint': 'http
         result = self.enroll(LOCK_PATH=str(self.lock), LOCK_PROBE=str(probe))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(probe.read_text(), 'held')
+        # The intent is recorded under the same lock: the lifecycle tool
+        # refuses a start that claims a held lock that is free, so a recorded
+        # intent proves the lock was held across the plan and the start.
+        self.assertEqual(self.record()['phase'], 'running')
 
     def test_intent_is_recorded_before_local_state(self):
         write(self.bootstrap, '''#!/usr/bin/env bash
@@ -207,11 +211,25 @@ exit 1
     def test_established_worker_with_a_record_is_not_re_enrolled(self):
         (self.state / 'status').mkdir(parents=True)
         (self.state / 'status' / 'established').touch()
+        write(self.state / 'kubelet.conf', 'credentials')
+        write(self.kubelet / 'pki' / 'kubelet-client-current.pem', 'certificate')
         self.start_record()
         self.lifecycle_tool('complete', payload={'node_uid': 'uid-1', 'node': 'worker'})
         result = self.enroll()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.record()['phase'], 'completed')
+
+    def test_established_worker_without_credentials_requires_recovery(self):
+        (self.state / 'status').mkdir(parents=True)
+        (self.state / 'status' / 'established').touch()
+        self.start_record()
+        self.lifecycle_tool('complete', payload={'node_uid': 'uid-1', 'node': 'worker'})
+        result = self.enroll()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('explicit recovery required', result.stderr)
+        record = self.record()
+        self.assertEqual(record['phase'], 'recovery_required')
+        self.assertEqual(record['failure_reason'], 'credentials_missing')
 
     def test_retry_after_a_lost_record_observes_the_authoritative_state(self):
         # The node is registered but the local record was lost: the retry must
@@ -228,6 +246,17 @@ exit 1
         self.assertEqual(record['evidence']['node_uid'], 'uid-1')
         self.assertTrue((self.state / 'status' / 'established').exists())
 
+
+    def test_a_completed_enrollment_without_credentials_writes_no_marker(self):
+        self.start_record()
+        self.lifecycle_tool('complete', payload={'node_uid': 'uid-1', 'node': 'worker'})
+        result = self.enroll()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('explicit recovery required', result.stderr)
+        self.assertFalse((self.state / 'status' / 'established').exists())
+        record = self.record()
+        self.assertEqual(record['phase'], 'recovery_required')
+        self.assertEqual(record['failure_reason'], 'credentials_missing')
 
 class ReadyFlow(WorkerEnroll):
     def setUp(self):
@@ -310,6 +339,31 @@ class ReadyFlow(WorkerEnroll):
         record = self.record()
         self.assertEqual(record['phase'], 'recovery_required')
         self.assertEqual(record['failure_reason'], 'credentials_missing')
+
+    def test_a_missing_registered_node_requires_recovery(self):
+        self.lifecycle_tool('complete', payload={'node_uid': 'uid-1', 'node': 'worker'})
+        result = self.ready(OBSERVE_ERROR='node_not_found')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('explicit recovery', result.stderr)
+        record = self.record()
+        self.assertEqual(record['phase'], 'recovery_required')
+        self.assertEqual(record['failure_reason'], 'node_missing')
+
+    def test_a_rejected_credential_requires_recovery(self):
+        self.lifecycle_tool('complete', payload={'node_uid': 'uid-1', 'node': 'worker'})
+        result = self.ready(OBSERVE_ERROR='unauthorized')
+        self.assertNotEqual(result.returncode, 0)
+        record = self.record()
+        self.assertEqual(record['phase'], 'recovery_required')
+        self.assertEqual(record['failure_reason'], 'credentials_invalid')
+
+    def test_an_unreachable_api_leaves_the_record_alone(self):
+        self.lifecycle_tool('complete', payload={'node_uid': 'uid-1', 'node': 'worker'})
+        result = self.ready(OBSERVE_ERROR='unavailable')
+        self.assertNotEqual(result.returncode, 0)
+        record = self.record()
+        self.assertEqual(record['phase'], 'completed')
+        self.assertNotIn('failure_reason', record)
 
 
 if __name__ == '__main__':

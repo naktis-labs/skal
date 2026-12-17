@@ -86,6 +86,38 @@ esac
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(json.loads(result.stdout)['error'], 'unmanaged or inconsistent worker state')
 
+    def test_an_incomplete_enrollment_is_retryable(self):
+        # The state of an interrupted enrollment matches the desired identity:
+        # the plan is ready and the enrollment may be retried.
+        state = self.root / 'state'
+        (state / 'status').mkdir(parents=True)
+        state.chmod(0o700)
+        (state / 'identity.json').write_text('{"schema": 1}')
+        result = self.run_plan()
+        self.assertEqual(result.returncode, 0, result.stdout)
+        plan = json.loads(result.stdout)
+        self.assertEqual(plan['outcome'], 'ready')
+        self.assertEqual(plan['checks']['existingState'], 'incomplete enrollment')
+
+    def test_a_different_identity_in_existing_state_is_blocked(self):
+        state = self.root / 'state'
+        (state / 'status').mkdir(parents=True)
+        state.chmod(0o700)
+        (state / 'identity.json').write_text('{"schema": 2}')
+        result = self.run_plan()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(json.loads(result.stdout)['error'], 'unmanaged or inconsistent worker state')
+
+    def test_an_established_worker_has_no_applicable_plan(self):
+        state = self.root / 'state'
+        (state / 'status').mkdir(parents=True)
+        state.chmod(0o700)
+        (state / 'identity.json').write_text('{"schema": 1}')
+        (state / 'status' / 'established').touch()
+        result = self.run_plan()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(json.loads(result.stdout)['error'], 'worker is established; enrollment plan is not applicable')
+
     def test_existing_kubelet_data_blocks_adoption(self):
         kubelet = self.root / 'kubelet'
         kubelet.mkdir()

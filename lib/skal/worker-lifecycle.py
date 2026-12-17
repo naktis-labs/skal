@@ -218,27 +218,48 @@ def archive(record):
     return {key: value for key, value in record.items() if key != 'previous_operations'}
 
 
+def escalate(record, reason):
+    """Record that the operation cannot continue without explicit recovery."""
+    if record['phase'] == RECOVERY:
+        return record
+    record['failure_reason'] = reason
+    record['phase'] = RECOVERY
+    record['outcome'] = RECOVERY
+    record.pop('pending_reason', None)
+    record['updated_at'] = timestamp()
+    record['history'] = (record['history'] + [{'phase': RECOVERY, 'at': record['updated_at']}])[-HISTORY_LIMIT:]
+    return record
+
+
 def start(record, data):
-    """Begin or retry an operation. The identity is immutable per operation."""
+    """Begin or retry an operation. The identity is immutable per operation.
+
+    Returns the record to store and, when the operation is refused, the
+    reason for the refusal. A refusal is persisted: the operator must see
+    that the operation needs explicit recovery.
+    """
     previous = []
     if record is not None:
         if record['identity'] == data and record['phase'] in (RUNNING, PENDING, COMPLETED):
             # An identical, unfinished or finished operation is not restarted.
-            return record
+            return record, None
         if record['phase'] == FAILED and record['identity'] == data:
             # A failed operation is retryable with the same identity. The
             # failure evidence is archived, never overwritten.
             previous = (record.get('previous_operations') or []) + [archive(record)]
             previous = previous[-ARCHIVE_LIMIT:]
         else:
-            reject('Existing operation requires recovery', RECOVERY)
+            if record['phase'] == RECOVERY:
+                return record, 'The operation requires explicit recovery'
+            escalate(record, 'identity_changed')
+            return record, 'Existing operation requires recovery'
     now = timestamp()
     started = {'schema_version': 1, 'kind': 'worker-enrollment', 'operation_id': str(uuid.uuid4()),
                'identity': data, 'phase': RUNNING, 'outcome': RUNNING,
                'created_at': now, 'updated_at': now, 'history': [{'phase': RUNNING, 'at': now}]}
     if previous:
         started['previous_operations'] = previous
-    return started
+    return started, None
 
 
 def advance(record, command, data):
@@ -348,7 +369,12 @@ def run(directory_path, command, coordination_lock, coordination_held=False):
         if command == 'status':
             return record if record is not None else {'outcome': 'not_found'}
         if command == 'start':
-            record = start(record, data)
+            record, refusal = start(record, data)
+            if refusal:
+                # The refusal is persisted so that the durable record names
+                # the recovery requirement instead of the previous phase.
+                save(directory, record)
+                reject(refusal, RECOVERY)
         else:
             if record is None:
                 reject('No operation to update', RECOVERY)

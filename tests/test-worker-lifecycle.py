@@ -57,7 +57,7 @@ class LifecycleTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(record['outcome'], 'recovery_required')
 
-    def test_start_retry_and_mismatch_preserve_record(self):
+    def test_start_retry_is_idempotent_and_a_mismatch_escalates(self):
         first = self.start()
         result, retry = self.run_cli('start', IDENTITY)
         self.assertEqual(result.returncode, 0)
@@ -66,7 +66,13 @@ class LifecycleTests(unittest.TestCase):
         result, error = self.run_cli('start', changed)
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(error['outcome'], 'recovery_required')
-        self.assertEqual(self.run_cli('status')[1], first)
+        # The refusal is durable: the record names the recovery requirement
+        # and keeps the identity that was actually recorded.
+        record = self.run_cli('status')[1]
+        self.assertEqual(record['phase'], 'recovery_required')
+        self.assertEqual(record['outcome'], 'recovery_required')
+        self.assertEqual(record['failure_reason'], 'identity_changed')
+        self.assertEqual(record['identity'], IDENTITY)
 
     def test_completion_requires_matching_observed_evidence(self):
         original = self.start()

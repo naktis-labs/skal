@@ -260,14 +260,16 @@ The record distinguishes five outcomes and never collapses one into another.
 | `running` | The intent is recorded and the side effects are in progress. | Wait, and read the journal of `skal-bootstrap.service` and `skal-worker-ready.service`. |
 | `completed` | The worker read its own Node object back from the API server and it matched. | None. |
 | `failed` | The attempt failed. | Fix the cause, then re-run `systemctl restart skal-bootstrap.service` with the same identity. The failure evidence is archived under `previous_operations`, never overwritten. |
-| `recovery_required` | The state is inconsistent, the registered node identity changed or the established credentials are missing. | Explicit recovery only. A new enrollment with a different identity is refused; restore the expected state or decommission the node deliberately. |
+| `recovery_required` | The state is inconsistent: the registered node identity changed or disappeared, the established credentials are missing or were rejected, or an enrollment with a different identity was refused. | Explicit recovery only. A new enrollment with a different identity is refused; restore the expected state or decommission the node deliberately. |
 
 A retry with the same identity is allowed after `failed` and is refused after
-`recovery_required`. The same node-local lock that serializes bootstrap also
-serializes lifecycle transitions, so a lifecycle transition cannot interleave
-with bootstrap state initialization. A retry also tolerates a crash between the
-cluster-side registration and the local record update: the worker asks the API
-server for its own Node object before it enrolls again.
+`recovery_required`. A refused start is persisted as `recovery_required`, so the
+record always names the outcome an operator has to act on. The same node-local
+lock that serializes bootstrap also serializes lifecycle transitions, so a
+lifecycle transition cannot interleave with bootstrap state initialization. A
+retry also tolerates a crash between the cluster-side registration and the
+local record update: the worker asks the API server for its own Node object
+before it enrolls again.
 
 Inspect the record without the API server:
 
