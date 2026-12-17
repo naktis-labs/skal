@@ -14,3 +14,15 @@ Renew kubelet credentials through native rotation. For managed control-plane cer
 Bootstrap secrets must be available before the Kubernetes API is running. A Kubernetes-hosted secret operator or in-cluster KMS cannot be the sole provider of credentials on which its own cluster startup depends. Avoid custom secret stores and never put secret values in Nix derivations, logs or public repository files.
 
 References: [Kubernetes encryption at rest](https://kubernetes.io/docs/tasks/administer-cluster/encrypt-data/), [KMS provider](https://kubernetes.io/docs/tasks/administer-cluster/kms-provider/), [kubelet certificate rotation](https://kubernetes.io/docs/tasks/tls/certificate-rotation/).
+
+## Worker bootstrap material
+
+Provision the bootstrap kubeconfig and CA through an authenticated out-of-band
+channel, not Nix evaluation or the store. A short-lived token permits CSR
+submission; it is not proof of node identity. Administrators verify each CSR
+and approve it separately, including serving CSRs. Remove the bootstrap token
+and provisioned kubeconfig after client enrollment; protect the persistent
+kubelet private key and back it up or explicitly re-enroll after loss. Token
+expiry does not renew or revoke issued client certificates. Native client
+certificate rotation depends on the control plane's CSR approver, CA validity,
+and uninterrupted connectivity; serving renewal requires further approval.

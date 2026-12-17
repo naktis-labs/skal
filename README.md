@@ -121,6 +121,7 @@ nix flake lock path:.
 nix flake check --no-build --show-trace --option allow-import-from-derivation false path:.
 nix build -L 'path:.#checks.x86_64-linux.bootstrap-state'
 nix build -L 'path:.#checks.x86_64-linux.single-node'
+nix build -L 'path:.#checks.x86_64-linux.multi-node'
 ```
 
 The explicit `path:` flake reference also works in SHA-256 Git checkouts where
@@ -128,7 +129,7 @@ Nix's Git fetcher cannot open the repository. It includes ignored and untracked
 files, so use a clean checkout without local secrets.
 CI evaluates the flake and VM derivation without IFD, checks that the generated
 flake is current, and runs bootstrap regression tests before the KVM integration build.
-Both CI jobs substitute from `https://skal.cachix.org`; trusted pushes to main
+CI jobs substitute from `https://skal.cachix.org`; trusted pushes to main
 can publish build results there if `CACHIX_AUTH_TOKEN` is configured as a
 repository Actions secret. Pull requests never receive that write token.
 
@@ -150,14 +151,16 @@ non-destructive rejection of existing or incomplete state.
 
 ### Known limitations
 
-- Initial implementation only: one IPv4 node, no external etcd, HA, join, Kine,
-  IPv6/dual-stack, migration, runtime classes or coordinated upgrades.
+- Initial implementation only: one IPv4 control plane and joined workers; no
+  external etcd, HA, control-plane join, Kine, IPv6/dual-stack, migration,
+  runtime classes or coordinated upgrades.
 - The module rejects changes to the recorded cluster identity or selected
   Kubernetes/etcd version. Automatic certificate renewal for the control
   plane and the kubelet's serving certificate, key rotation, backups and
   explicit restore/decommission workflows are not implemented.
 - On the first node, kubeadm provisions an initial kubelet client identity;
-  native client rotation is configured. Worker TLS bootstrap is deferred.
+  native client rotation is configured. Workers use TLS bootstrap with manual
+  initial client and serving CSR approval.
 - nix-snapshotter's image service can resolve Nix image references, and the
   default snapshotter also handles conventional OCI images. Workload-level
   restriction of Nix image references is not implemented; do not treat this
@@ -165,3 +168,65 @@ non-destructive rejection of existing or incomplete state.
 - No declared compatibility matrix until the VM check has actually passed.
   Existing persistent state is never intentionally reinitialized by the
   module. Recovery from interrupted transitions still requires operator review.
+
+## Experimental worker enrollment
+
+This increment is intended for a fresh machine, not migration from k3s or
+adoption of an existing Kubernetes node. On the existing Skal control plane,
+set `services.skal.bootstrap.allowWorkerJoin = true;` and activate the new
+configuration. It enables bootstrap-token authentication and grants token
+identities permission to submit CSRs, not automatic initial approval. On a
+fresh worker configure:
+
+```nix
+services.skal = {
+  enable = true;
+  role = "worker";
+  bootstrap.mode = "join";
+  nodeAddress = "192.0.2.11";
+  bootstrap.kubeconfigFile = "/var/lib/skal/bootstrap.conf";
+  bootstrap.clientCAFile = "/var/lib/skal/ca.crt";
+};
+```
+
+Provision both files via a trusted out-of-band secret-delivery system before
+starting `skal-bootstrap.service`. The kubeconfig must be owned by root, mode
+`0600`, contain a token and an HTTPS endpoint with the cluster CA embedded,
+and the embedded CA must match the separately provisioned CA. The endpoint
+must match a subject alternative name in the API server certificate. Neither
+file's contents belong in Nix configuration or the Nix store. Restrict access
+to the API and kubelet ports; configure a suitable multi-node CNI and routing
+on every node. Skal does not install a CNI, DNS, or kube-proxy.
+
+Create a short-lived authentication token on the control plane using
+`kubeadm token create --kubeconfig /var/lib/kubernetes/admin.conf --ttl 30m --usages authentication`.
+Protect its output and deliver it only to the intended worker. Build the
+kubeconfig on that worker using `kubectl config` and `--embed-certs=true`; avoid
+exposing the token in shell history or process arguments. Start the bootstrap
+and kubelet services. Inspect pending CSRs with `kubectl get csr -o yaml`,
+verify `spec.signerName` is exactly `kubernetes.io/kube-apiserver-client-kubelet`,
+`spec.username` is the intended bootstrap token identity, and verify the CSR
+subject is `CN=system:node:<node-name>,O=system:nodes` and public key matches
+the intended node through a separate trusted channel. Approve only that CSR using
+`kubectl certificate approve NAME`. Serving CSRs must have signer `kubernetes.io/kubelet-serving` and a matching
+`system:node:<node-name>` requester and subject. Verify the public key and every
+requested DNS/IP SAN against the intended node through a separate trusted
+channel before approval. Bootstrap tokens may submit CSRs for other signers;
+never approve them merely because they appear in the queue. A bootstrap token
+alone cannot establish which node submitted a request. Revocation of the token
+does not revoke certificates already issued.
+
+After enrollment remove the token and bootstrap kubeconfig; retain the trusted
+CA and `/var/lib/kubernetes` and `/var/lib/kubelet` state. Client certificates
+rotate using Kubernetes' native mechanism; serving certificate renewals need
+manual CSR approval. Provision a replacement token if a partial join's token
+expires. An expired or missing established client credential or changed node identity is a
+recovery error. If a node was offline beyond client certificate expiry, restore
+valid credentials from a trusted backup or explicitly decommission and re-enroll
+it; merely replacing its bootstrap token does not bypass the established-state
+safety guard. In all such cases: stop the service, investigate and restore valid state, then run
+`systemctl restart skal-bootstrap.service kubelet.service` (or reboot); or
+explicitly decommission the old Kubernetes Node and re-enroll a freshly
+prepared machine. Never delete or reset state implicitly. Initial CSR approval,
+certificate revocation and CA rotation remain operator responsibilities; HA
+control planes and automated node decommission are not implemented.

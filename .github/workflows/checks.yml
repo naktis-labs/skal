@@ -45,6 +45,8 @@ jobs:
         run: nix flake check --no-build --show-trace path:.
       - name: Evaluate the single-node VM derivation
         run: nix eval --raw --show-trace 'path:.#checks.x86_64-linux.single-node.drvPath'
+      - name: Evaluate the multi-node VM derivation
+        run: nix eval --raw --show-trace 'path:.#checks.x86_64-linux.multi-node.drvPath'
       - name: Verify generated flake.nix is current
         run: nix build -L --show-trace 'path:.#checks.x86_64-linux.check-flake-file'
       - name: Run bootstrap regression tests
@@ -82,3 +84,36 @@ jobs:
           skipAddingSubstituter: true
       - name: Build and run the integration test
         run: nix build -L --show-trace 'path:.#checks.x86_64-linux.single-node'
+
+  multi-node:
+    name: Multi-node NixOS VM integration
+    needs: evaluate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Enable KVM for the Nix build users
+        run: |
+          test -c /dev/kvm
+          sudo chmod 0666 /dev/kvm
+      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31
+        with:
+          extra_nix_config: |
+            system-features = nixos-test benchmark big-parallel kvm
+            allow-import-from-derivation = false
+            extra-substituters = https://skal.cachix.org
+            extra-trusted-public-keys = skal.cachix.org-1:kjD+hV0OT/Jv65DVRVXZ2lyNlhmvLifHxwVly/LXCVw=
+      - name: Publish to Skal Cachix on main
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: cachix/cachix-action@982fc1dcbd6f7b2fc2fffb14df5755bd482f4a1d # v18.0.0
+        with:
+          name: skal
+          authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          skipPush: ${{ secrets.CACHIX_AUTH_TOKEN == '' }}
+          skipAddingSubstituter: true
+      - name: Build and run the integration test
+        run: nix build -L --show-trace 'path:.#checks.x86_64-linux.multi-node'

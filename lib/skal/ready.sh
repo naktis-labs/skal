@@ -7,6 +7,7 @@ state_dir=$1
 etcd_dir=$2
 node_name=$3
 rbac=$4
+worker_rbac=${5:-}
 
 admin=(kubectl --kubeconfig "$state_dir/super-admin.conf" --request-timeout=5s)
 
@@ -37,6 +38,13 @@ if [[ ! -e "$state_dir/status/bootstrap-complete" ]]; then
   wait_for "${admin[@]}" get node "$node_name"
   "${admin[@]}" label node "$node_name" 'node-role.kubernetes.io/control-plane=' --overwrite
   touch "$state_dir/status/bootstrap-complete"
+fi
+
+# Enable worker enrollment once per cluster, including clusters initialized
+# before this option was enabled. Do not silently restore a revoked binding.
+if [[ -n "$worker_rbac" && ! -e "$state_dir/status/worker-bootstrap-enabled" ]]; then
+  "${admin[@]}" apply -f "$worker_rbac"
+  touch "$state_dir/status/worker-bootstrap-enabled"
 fi
 
 # On future boots, never re-grant an intentionally revoked admin role.
