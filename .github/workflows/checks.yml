@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   evaluate:
-    name: Evaluate flake and bootstrap tests
+    name: Evaluate flake outputs
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -33,34 +33,378 @@ jobs:
       - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31
         with:
           extra_nix_config: |
+            system-features = benchmark big-parallel
             allow-import-from-derivation = false
             extra-substituters = https://skal.cachix.org
             extra-trusted-public-keys = skal.cachix.org-1:kjD+hV0OT/Jv65DVRVXZ2lyNlhmvLifHxwVly/LXCVw=
-      - name: Publish to Skal Cachix on main
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        uses: cachix/cachix-action@982fc1dcbd6f7b2fc2fffb14df5755bd482f4a1d # v18.0.0
-        with:
-          name: skal
-          authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
-          skipPush: ${{ secrets.CACHIX_AUTH_TOKEN == '' }}
-          skipAddingSubstituter: true
       # Explicit path references bypass Nix's SHA-256-incompatible Git fetcher.
       - name: Evaluate flake outputs without builds or IFD
         run: nix flake check --no-build --show-trace path:.
-      - name: Evaluate the single-node VM derivation
-        run: nix eval --raw --show-trace 'path:.#checks.x86_64-linux.single-node.drvPath'
-      - name: Evaluate the multi-node VM derivation
-        run: nix eval --raw --show-trace 'path:.#checks.x86_64-linux.multi-node.drvPath'
-      - name: Verify generated flake.nix is current
-        run: nix build -L --show-trace 'path:.#checks.x86_64-linux.check-flake-file'
-      - name: Run bootstrap regression tests
-        run: nix build -L --show-trace 'path:.#checks.x86_64-linux.bootstrap-state'
 
-  single-node:
-    name: Single-node NixOS VM integration
-    needs: evaluate
+  discover:
+    name: Discover flake checks
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 30
+    outputs:
+      matrix: ${{ steps.discover.outputs.matrix }}
+      count: ${{ steps.discover.outputs.count }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Record the evaluated revision
+        run: |
+          revision=$(git rev-parse HEAD)
+          echo "Skal revision: $revision" >> "$GITHUB_STEP_SUMMARY"
+      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31
+        with:
+          extra_nix_config: |
+            system-features = benchmark big-parallel
+            allow-import-from-derivation = false
+            extra-substituters = https://skal.cachix.org
+            extra-trusted-public-keys = skal.cachix.org-1:kjD+hV0OT/Jv65DVRVXZ2lyNlhmvLifHxwVly/LXCVw=
+      # The matrix is derived from the evaluated flake, so a check added to the
+      # flake becomes a job without editing this workflow.
+      - name: Discover checks and build the job matrix
+        id: discover
+        # BEGIN discover-checks
+        run: |
+          python3 - <<'PY'
+          """Turn the evaluated flake checks into a GitHub Actions job matrix.
+
+          The program evaluates the `checks` output of the flake, reads the
+          system features every check derivation requires, and writes one
+          matrix entry per check. Entries name the runner, the Nix system
+          features the job may claim, and whether the job needs KVM.
+          """
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+
+          # Nix ends a quoted attribute path component at the next double
+          # quote and reads no escape inside it, so a name that holds one
+          # cannot be selected at all. Control characters cannot travel
+          # through a job name or an environment variable safely either.
+          # Every other name is a valid Nix attribute name.
+          UNSAFE_NAME = re.compile(r'["\x00-\x1f\x7f]')
+
+          # Bytes Nix accepts unencoded in the fragment of a flake reference.
+          # Every other byte is percent encoded, because the URL layer
+          # rewrites the fragment before Nix reads the attribute path.
+          URL_SAFE = frozenset(
+              b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+              b"-._~!$&'()*+,;=:@/"
+          )
+
+          # Runner label for every system the flake may declare checks for.
+          RUNNERS = {
+              "x86_64-linux": "ubuntu-24.04",
+              "aarch64-linux": "ubuntu-24.04-arm",
+          }
+
+          # Capabilities every runner provides.
+          BASE_FEATURES = ("benchmark", "big-parallel")
+
+          # Features the runners provide. The workflow claims only these in
+          # the Nix configuration, so a check that requires another feature
+          # fails the discovery instead of running with a capability the
+          # runner does not have.
+          SUPPORTED_FEATURES = ("benchmark", "big-parallel", "kvm", "nixos-test")
+
+          DEFAULT_TIMEOUT = 30
+          VM_TIMEOUT = 120
+
+          # GitHub caps a workflow run at 256 jobs and every entry costs a
+          # runner, so a pull request must not fan out without bound.
+          MAX_CHECKS = 64
+
+          EVALUATE_CHECKS = (
+              "checks: builtins.mapAttrs (system: cs: builtins.mapAttrs "
+              '(name: drv: drv.drvPath or "") cs) checks'
+          )
+
+
+          def run_nix(*arguments):
+              """Run a Nix command and return its standard output."""
+              completed = subprocess.run(
+                  ["nix", *arguments], capture_output=True, text=True, check=False
+              )
+              if completed.returncode != 0:
+                  sys.stderr.write(completed.stdout)
+                  sys.stderr.write(completed.stderr)
+                  raise SystemExit(
+                      f"nix {' '.join(arguments)} failed with status "
+                      f"{completed.returncode}"
+                  )
+              return completed.stdout
+
+
+          def evaluate_checks():
+              """Return {system: {check: drvPath}} for the evaluated checks."""
+              evaluated = run_nix(
+                  "eval", "--json", "--apply", EVALUATE_CHECKS, "path:.#checks"
+              )
+              return json.loads(evaluated)
+
+
+          def derivation_entries(payload):
+              """Return the derivation entries of a `nix derivation show` payload.
+
+              Nix wraps the entries in a `derivations` object in recent
+              versions and returns them bare in older ones. The entries are
+              keyed by the derivation name in one version and by the full
+              store path in another.
+              """
+              if isinstance(payload.get("derivations"), dict):
+                  return payload["derivations"]
+              return {
+                  name: entry
+                  for name, entry in payload.items()
+                  if name != "version" and isinstance(entry, dict)
+              }
+
+
+          def required_features(drv_paths):
+              """Return {drvPath: [feature, ...]} for the given derivations."""
+              features = {}
+              if not drv_paths:
+                  return features
+              entries = derivation_entries(
+                  json.loads(run_nix("derivation", "show", *sorted(drv_paths)))
+              )
+              for path in drv_paths:
+                  entry = entries.get(path)
+                  if entry is None:
+                      entry = entries.get(os.path.basename(path))
+                  if not isinstance(entry, dict):
+                      raise SystemExit(
+                          f"nix derivation show did not report {path}; the "
+                          "required system features stay unknown"
+                      )
+                  environment = entry.get("env", {})
+                  required = environment.get("requiredSystemFeatures", "")
+                  if not isinstance(required, str):
+                      raise SystemExit(
+                          f"{path} reports malformed required system features"
+                      )
+                  features[path] = required.split()
+              return features
+
+
+          def supported_features(required):
+              """Return the required features the runner provides.
+
+              The workflow claims the features it lists in the Nix
+              configuration, so a feature outside the supported set fails the
+              discovery rather than being claimed on a runner that does not
+              have it.
+              """
+              for feature in required:
+                  if feature not in SUPPORTED_FEATURES:
+                      raise SystemExit(
+                          f"the runner does not provide the system feature "
+                          f"{feature!r}; supported features are "
+                          f"{', '.join(SUPPORTED_FEATURES)}"
+                      )
+              return sorted(set(required))
+
+
+          def percent_encode(name):
+              """Return the name percent encoded for a flake reference.
+
+              Nix reads the fragment of a flake reference as a URL and
+              rewrites it, so a name that holds a character the URL layer
+              reserves is percent encoded before Nix sees it.
+              """
+              encoded = []
+              for byte in name.encode("utf-8"):
+                  if byte in URL_SAFE:
+                      encoded.append(chr(byte))
+                  else:
+                      encoded.append(f"%{byte:02X}")
+              return "".join(encoded)
+
+
+          def attribute_selector(system, check):
+              """Return the Nix attribute selector of a check.
+
+              Nix ends a quoted component at the next double quote and reads
+              no escape inside it, so the name is quoted as it stands.
+              """
+              return f'checks."{percent_encode(system)}"."{percent_encode(check)}"'
+
+
+          def display_name(check, system, needs_kvm):
+              """Return the job name reported for a check."""
+              title = check[:1].upper() + check[1:]
+              kind = "NixOS VM integration" if needs_kvm else "check"
+              return f"{title} {kind} ({system})"
+
+
+          def build_matrix(checks, features):
+              """Return one matrix entry per declared check."""
+              entries = []
+              for system in sorted(checks):
+                  runner = RUNNERS.get(system)
+                  if runner is None:
+                      raise SystemExit(
+                          f"no runner is mapped for system {system}; map it to a "
+                          "GitHub hosted label before the check can run"
+                      )
+                  for check in sorted(checks[system]):
+                      if not check:
+                          raise SystemExit("a check name must not be empty")
+                      if UNSAFE_NAME.search(check):
+                          raise SystemExit(
+                              f"check name {check!r} holds a double quote or a "
+                              "control character that Nix cannot select safely"
+                          )
+                      path = checks[system][check]
+                      if not path:
+                          raise SystemExit(
+                              f"check {system}.{check} is not a derivation; the "
+                              "workflow builds every check with nix build"
+                          )
+                      required = supported_features(features.get(path, []))
+                      needs_kvm = "kvm" in required
+                      entries.append(
+                          {
+                              "name": display_name(check, system, needs_kvm),
+                              "check": check,
+                              "system": system,
+                              "attributePath": attribute_selector(system, check),
+                              "runner": runner,
+                              "kvm": needs_kvm,
+                              "features": sorted(set(BASE_FEATURES) | set(required)),
+                              "timeoutMinutes": (
+                                  VM_TIMEOUT if needs_kvm else DEFAULT_TIMEOUT
+                              ),
+                          }
+                      )
+              if not entries:
+                  raise SystemExit("the flake declares no checks to run")
+              if len(entries) > MAX_CHECKS:
+                  raise SystemExit(
+                      f"the flake declares {len(entries)} checks, more than the "
+                      f"{MAX_CHECKS} jobs a single run may fan out to"
+                  )
+              return entries
+
+
+          def markdown_cell(text):
+              """Return the text safe to place in a markdown table cell.
+
+              A check name comes from the flake, so the characters markdown
+              reads as syntax are escaped before the cell is written.
+              """
+              escaped = text.replace("\\", "\\\\")
+              for character in ("|", "`", "*", "_", "[", "]", "<", ">", "&", "#", "!", "~"):
+                  escaped = escaped.replace(character, "\\" + character)
+              return escaped
+
+
+          def write_outputs(entries):
+              """Write the matrix and the job summary."""
+              output_path = os.environ.get("GITHUB_OUTPUT")
+              summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+              if not output_path or not summary_path:
+                  raise SystemExit("GITHUB_OUTPUT and GITHUB_STEP_SUMMARY are required")
+              matrix = {"include": entries}
+              with open(output_path, "a", encoding="utf-8") as handle:
+                  handle.write(f"matrix={json.dumps(matrix, separators=(',', ':'))}\n")
+                  handle.write(f"count={len(entries)}\n")
+              with open(summary_path, "a", encoding="utf-8") as handle:
+                  handle.write("| check | system | runner | kvm | timeout |\n")
+                  handle.write("| --- | --- | --- | --- | --- |\n")
+                  for entry in entries:
+                      # The check name comes from the flake; the system and
+                      # the runner come from the mapping this program holds.
+                      handle.write(
+                          f"| {markdown_cell(entry['check'])} | "
+                          f"{entry['system']} | "
+                          f"{entry['runner']} | "
+                          f"{'yes' if entry['kvm'] else 'no'} | "
+                          f"{entry['timeoutMinutes']} |\n"
+                      )
+              return matrix
+
+
+          def main():
+              """Discover the checks and publish the job matrix."""
+              checks = evaluate_checks()
+              if not checks:
+                  raise SystemExit("the flake declares no checks to run")
+              paths = {
+                  path
+                  for system in checks.values()
+                  for path in system.values()
+                  if path
+              }
+              entries = build_matrix(checks, required_features(paths))
+              matrix = write_outputs(entries)
+              for entry in matrix["include"]:
+                  print(
+                      f"check {entry['system']}.{entry['check']} runs on "
+                      f"{entry['runner']} (kvm={entry['kvm']})"
+                  )
+              return 0
+
+
+          if __name__ == "__main__":
+              sys.exit(main())
+          PY
+        # END discover-checks
+
+  policy:
+    name: Verify the workflow policy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Record the evaluated revision
+        run: |
+          revision=$(git rev-parse HEAD)
+          echo "Skal revision: $revision" >> "$GITHUB_STEP_SUMMARY"
+      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31
+        with:
+          extra_nix_config: |
+            system-features = benchmark big-parallel
+            allow-import-from-derivation = false
+            extra-substituters = https://skal.cachix.org
+            extra-trusted-public-keys = skal.cachix.org-1:kjD+hV0OT/Jv65DVRVXZ2lyNlhmvLifHxwVly/LXCVw=
+      # The policy test detects regressions in this workflow. It does not
+      # stand in the way of a change that edits the workflow and the test
+      # together; that belongs in review.
+      # The policy test needs these tools. A missing tool fails the job here
+      # rather than letting the test skip the cases that need it.
+      - name: Check the policy test dependencies
+        run: |
+          set -eu
+          for tool in python3 nix yq; do
+            if ! command -v "$tool" > /dev/null; then
+              echo "the policy test needs $tool" >&2
+              exit 1
+            fi
+          done
+      - name: Run the workflow policy tests
+        run: python3 tests/test-checks-workflow.py
+
+  checks:
+    name: ${{ matrix.name }}
+    needs: [evaluate, discover, policy]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: ${{ matrix.timeoutMinutes }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.discover.outputs.matrix) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -72,13 +416,14 @@ jobs:
           revision=$(git rev-parse HEAD)
           echo "Skal revision: $revision" >> "$GITHUB_STEP_SUMMARY"
       - name: Enable KVM for the Nix build users
+        if: matrix.kvm
         run: |
           test -c /dev/kvm
           sudo chmod 0666 /dev/kvm
       - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31
         with:
           extra_nix_config: |
-            system-features = nixos-test benchmark big-parallel kvm
+            system-features = ${{ join(matrix.features, ' ') }}
             allow-import-from-derivation = false
             extra-substituters = https://skal.cachix.org
             extra-trusted-public-keys = skal.cachix.org-1:kjD+hV0OT/Jv65DVRVXZ2lyNlhmvLifHxwVly/LXCVw=
@@ -90,42 +435,10 @@ jobs:
           authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
           skipPush: ${{ secrets.CACHIX_AUTH_TOKEN == '' }}
           skipAddingSubstituter: true
-      - name: Build and run the integration test
-        run: nix build -L --show-trace 'path:.#checks.x86_64-linux.single-node'
-
-  multi-node:
-    name: Multi-node NixOS VM integration
-    needs: evaluate
-    runs-on: ubuntu-24.04
-    timeout-minutes: 120
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-          persist-credentials: false
-      - name: Record the evaluated revision
-        run: |
-          revision=$(git rev-parse HEAD)
-          echo "Skal revision: $revision" >> "$GITHUB_STEP_SUMMARY"
-      - name: Enable KVM for the Nix build users
-        run: |
-          test -c /dev/kvm
-          sudo chmod 0666 /dev/kvm
-      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31
-        with:
-          extra_nix_config: |
-            system-features = nixos-test benchmark big-parallel kvm
-            allow-import-from-derivation = false
-            extra-substituters = https://skal.cachix.org
-            extra-trusted-public-keys = skal.cachix.org-1:kjD+hV0OT/Jv65DVRVXZ2lyNlhmvLifHxwVly/LXCVw=
-      - name: Publish to Skal Cachix on main
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        uses: cachix/cachix-action@982fc1dcbd6f7b2fc2fffb14df5755bd482f4a1d # v18.0.0
-        with:
-          name: skal
-          authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
-          skipPush: ${{ secrets.CACHIX_AUTH_TOKEN == '' }}
-          skipAddingSubstituter: true
-      - name: Build and run the integration test
-        run: nix build -L --show-trace 'path:.#checks.x86_64-linux.multi-node'
+      # The attribute selector comes from the evaluated flake and keeps the
+      # quotes Nix needs for a name that holds a dot. The shell passes the
+      # variable through unchanged, so the quotes reach Nix untouched.
+      - name: Build and run the check
+        env:
+          CHECK: ${{ matrix.attributePath }}
+        run: nix build -L --show-trace "path:.#$CHECK"
