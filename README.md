@@ -271,6 +271,12 @@ retry also tolerates a crash between the cluster-side registration and the
 local record update: the worker asks the API server for its own Node object
 before it enrolls again.
 
+The establishment service re-verifies a completed enrollment every time it
+runs. While the API server is unreachable it fails and retries, and the unit
+therefore reports a failure during an outage even though the recorded evidence
+is intact and unchanged. A replaced node, a rejected credential or a missing
+node is not an outage: those are recovery cases and are recorded as such.
+
 Inspect the record without the API server:
 
 ```

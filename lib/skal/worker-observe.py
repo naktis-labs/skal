@@ -93,7 +93,9 @@ def main():
     except Observation as error:
         print(json.dumps({'error': error.code}))
         return 1
-    except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError):
+    except Exception:
+        # The contract is a stable error code: an unexpected failure must not
+        # become a traceback that a caller could mistake for an answer.
         print(json.dumps({'error': INCONSISTENT}))
         return 1
 

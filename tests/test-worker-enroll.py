@@ -96,6 +96,8 @@ OBSERVER = '''#!/usr/bin/env python3
 import json, os, sys
 args = sys.argv[1:]
 expected = args[args.index('--expected-uid') + 1] if '--expected-uid' in args else ''
+if os.environ.get('OBSERVE_EMPTY'):
+    sys.exit(1)
 code = os.environ.get('OBSERVE_ERROR', '')
 if code:
     print(json.dumps({'error': code}))
@@ -380,6 +382,15 @@ class ReadyFlow(WorkerEnroll):
         record = self.record()
         self.assertEqual(record['phase'], 'recovery_required')
         self.assertEqual(record['failure_reason'], 'credentials_invalid')
+
+    def test_an_empty_observation_is_not_a_confirmation(self):
+        self.lifecycle_tool('complete', payload={'node_uid': 'uid-1', 'node': 'worker'})
+        result = self.ready(OBSERVE_EMPTY='1')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((self.state / 'status' / 'established').exists())
+        record = self.record()
+        self.assertEqual(record['phase'], 'recovery_required')
+        self.assertEqual(record['failure_reason'], 'observation_inconsistent')
 
     def test_an_unreachable_api_leaves_the_record_alone(self):
         self.lifecycle_tool('complete', payload={'node_uid': 'uid-1', 'node': 'worker'})

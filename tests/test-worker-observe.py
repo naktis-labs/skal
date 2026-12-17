@@ -110,5 +110,12 @@ esac
         self.assertNotIn('key', result.stdout)
 
 
+    def test_an_unexpected_shape_reports_inconsistent(self):
+        self.conf['clusters'][0]['cluster'] = 'not-an-object'
+        result = self.observe()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(json.loads(result.stdout)['error'], 'inconsistent')
+        self.assertNotIn('Traceback', result.stderr)
+
 if __name__ == '__main__':
     unittest.main()

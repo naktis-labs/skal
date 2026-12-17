@@ -49,7 +49,10 @@ case "$phase" in
       error=$(printf '%s' "$observed" | jq -r '.error // empty' 2>/dev/null || true)
       case "$error" in
         '')
-          # The observation confirmed the registered node.
+          # The observation must confirm the node, not merely avoid an error.
+          node_uid=$(printf '%s' "$observed" | jq -r '.node_uid // empty' 2>/dev/null || true)
+          [ -n "$node_uid" ] ||
+            escalate 'observation_inconsistent' "the worker node registration could not be confirmed; explicit recovery required"
           ;;
         node_uid_changed)
           escalate 'node_uid_changed' "the worker node identity changed; explicit recovery required"

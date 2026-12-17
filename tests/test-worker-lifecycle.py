@@ -352,6 +352,31 @@ class LifecycleTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(error['outcome'], 'recovery_required')
 
+    def test_an_identity_escalation_can_be_resumed_with_the_recorded_identity(self):
+        self.start()
+        result, error = self.run_cli('start', dict(IDENTITY, version='v2'))
+        self.assertNotEqual(result.returncode, 0)
+        escalated = self.run_cli('status')[1]
+        self.assertEqual(escalated['phase'], 'recovery_required')
+        self.assertEqual(escalated['failure_reason'], 'identity_changed')
+        # The operator restored the recorded identity: the attempt continues
+        # and the escalation is archived, not overwritten.
+        result, record = self.run_cli('start', IDENTITY)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(record['phase'], 'running')
+        self.assertEqual(record['identity'], IDENTITY)
+        self.assertEqual(len(record['previous_operations']), 1)
+        self.assertEqual(record['previous_operations'][0]['phase'], 'recovery_required')
+        self.assertEqual(record['previous_operations'][0]['failure_reason'], 'identity_changed')
+
+    def test_an_identity_escalation_does_not_admit_a_different_identity(self):
+        self.start()
+        self.run_cli('start', dict(IDENTITY, version='v2'))
+        result, error = self.run_cli('start', dict(IDENTITY, version='v3'))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(error['outcome'], 'recovery_required')
+        self.assertEqual(self.run_cli('status')[1]['phase'], 'recovery_required')
+
     def test_fail_cannot_replace_a_completed_operation(self):
         self.start()
         self.run_cli('complete', {'node_uid': 'uid', 'node': IDENTITY['node']})

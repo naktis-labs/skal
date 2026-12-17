@@ -243,7 +243,14 @@ def start(record, data):
         if record['identity'] == data and record['phase'] in (RUNNING, PENDING, COMPLETED):
             # An identical, unfinished or finished operation is not restarted.
             return record, None
-        if record['phase'] == FAILED and record['identity'] == data:
+        if (record['phase'] == RECOVERY and record.get('failure_reason') == 'identity_changed'
+                and record['identity'] == data):
+            # The operation was escalated because a different identity was
+            # offered. The recorded identity is restored, so the operator
+            # reconciled the state unambiguously and the attempt continues.
+            previous = (record.get('previous_operations') or []) + [archive(record)]
+            previous = previous[-ARCHIVE_LIMIT:]
+        elif record['phase'] == FAILED and record['identity'] == data:
             # A failed operation is retryable with the same identity. The
             # failure evidence is archived, never overwritten.
             previous = (record.get('previous_operations') or []) + [archive(record)]
