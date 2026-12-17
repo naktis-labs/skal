@@ -231,6 +231,30 @@ exit 1
         self.assertEqual(record['phase'], 'recovery_required')
         self.assertEqual(record['failure_reason'], 'credentials_missing')
 
+    def test_established_worker_with_a_recovery_record_is_not_re_enrolled(self):
+        (self.state / 'status').mkdir(parents=True)
+        (self.state / 'status' / 'established').touch()
+        write(self.state / 'kubelet.conf', 'credentials')
+        write(self.kubelet / 'pki' / 'kubelet-client-current.pem', 'certificate')
+        self.start_record()
+        self.lifecycle_tool('recovery', payload={'reason': 'node_uid_changed'})
+        result = self.enroll()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('explicit recovery', result.stderr)
+        self.assertEqual(self.record()['phase'], 'recovery_required')
+
+    def test_established_worker_with_a_failed_record_is_not_re_enrolled(self):
+        (self.state / 'status').mkdir(parents=True)
+        (self.state / 'status' / 'established').touch()
+        write(self.state / 'kubelet.conf', 'credentials')
+        write(self.kubelet / 'pki' / 'kubelet-client-current.pem', 'certificate')
+        self.start_record()
+        self.lifecycle_tool('fail', payload={'reason': 'bootstrap_failed'})
+        result = self.enroll()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('failed previously', result.stderr)
+        self.assertEqual(self.record()['phase'], 'failed')
+
     def test_retry_after_a_lost_record_observes_the_authoritative_state(self):
         # The node is registered but the local record was lost: the retry must
         # confirm the registration instead of enrolling again.
