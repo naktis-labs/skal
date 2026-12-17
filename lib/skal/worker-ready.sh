@@ -60,6 +60,10 @@ case "$phase" in
     reason=$(printf '%s' "$record" | jq -r '.failure_reason // "unknown"')
     fail "the enrollment requires explicit recovery (reason: $reason)"
     ;;
+  pending)
+    # The registration is still in flight. The observation below decides
+    # whether it completed in the meantime.
+    ;;
 esac
 
 recorded_node=$(printf '%s' "$record" | jq -r '.identity.node // empty')
